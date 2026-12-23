@@ -50,21 +50,13 @@ def windows(path, size=1100):
     """(paper mask, window labels, stats, centroids) for one photo, or None.
 
     Windows are the enclosed holes in the paper -- one per print's picture area,
-    found the same way count_windows() finds them.
+    found by the same paper_holes() count_windows() uses.
     """
     seg = C._segment_prints(path, size)
     if seg is None or not seg["big"]:
         return None
-    paper = np.isin(seg["labels"], seg["big"])
-    ys, xs = np.where(paper)
-    sub = paper[ys.min():ys.max() + 1, xs.min():xs.max() + 1].astype(np.uint8)
-    notpaper = np.pad(1 - sub, 1, constant_values=1)
-    ffmask = np.zeros((notpaper.shape[0] + 2, notpaper.shape[1] + 2), np.uint8)
-    filled = notpaper.copy()
-    cv2.floodFill(filled, ffmask, (0, 0), 2)
-    holes = (((notpaper == 1) & (filled != 2))[1:-1, 1:-1]).astype(np.uint8)
-    n, lbl, stats, cent = cv2.connectedComponentsWithStats(holes, 8)
-    return sub, lbl, stats, cent, n
+    sub, lbl, stats, cent = C.paper_holes(np.isin(seg["labels"], seg["big"]))
+    return sub, lbl, stats, cent, len(stats)
 
 
 def border_vote(path):

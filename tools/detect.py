@@ -28,7 +28,6 @@ import sys
 import argparse
 
 import cv2
-import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import checleaner
@@ -50,26 +49,11 @@ def sheen_report(path: str) -> str:
     values, which is where its own 105 comes from (docs/PIPELINE.md § 3).
     """
     seg = checleaner._segment_prints(path)
-    if seg is None:
+    if seg is None or not seg["big"]:
         return "no segmentation"
-    idx = seg["big"][0] if seg["big"] else 1
-    blob = seg["labels"] == idx
-    raw = seg["raw"] & blob
-    k = np.ones((2 * checleaner.SHEEN_ERODE + 1,) * 2, np.uint8)
-    n, lbl, stats, _ = cv2.connectedComponentsWithStats(
-        cv2.erode(raw.astype(np.uint8), k), 8)
-    pieces = []
-    for i in range(1, n):
-        area = int(stats[i, cv2.CC_STAT_AREA])
-        if area < checleaner.SHEEN_MIN_AREA * blob.size:
-            continue
-        grown = ((cv2.dilate((lbl == i).astype(np.uint8), k) > 0) & raw).astype(np.uint8)
-        rim = (cv2.dilate(grown, np.ones((3, 3), np.uint8)) - grown) > 0
-        if not rim.any():
-            continue
-        score = float(seg["edge"][rim].mean())
-        pieces.append(f"{area}px@{score:.0f}"
-                      + ("" if score >= checleaner.CARD_EDGE_SHARP else "*"))
+    idx = checleaner._largest_blob(seg)
+    pieces = [f"{area}px@{sharp:.0f}" + ("" if sharp >= checleaner.CARD_EDGE_SHARP else "*")
+              for _, area, sharp in checleaner._paper_pieces(seg, idx)]
     box = checleaner._sheen_free_bbox(seg, idx)
     return (f"box={box if box else 'none (blob stands)'} "
             f"pieces=[{', '.join(pieces)}]  (* = read as sheen)")

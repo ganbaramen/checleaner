@@ -359,6 +359,34 @@ def paper_mask(path: str, shape) -> np.ndarray | None:
     return cv2.resize(big, (w, h), interpolation=cv2.INTER_NEAREST).astype(bool)
 
 
+def _largest_blob(seg) -> int:
+    """Label of the biggest print-sized blob. `seg["big"]` must not be empty."""
+    return max(seg["big"], key=lambda i: seg["stats"][i, cv2.CC_STAT_AREA])
+
+
+def _paper_pieces(seg, idx: int):
+    """Each separate piece of paper in a blob, as (mask, eroded area, sharpness).
+
+    Sharpness is the mean Scharr magnitude around the piece's own rim, which is
+    what CARD_EDGE_SHARP judges: a card ends crisply, desk sheen fades out.
+    """
+    blob = seg["labels"] == idx
+    raw = seg["raw"] & blob
+    k = np.ones((2 * SHEEN_ERODE + 1,) * 2, np.uint8)
+    # Erode to part pieces that merely touch, then measure each piece grown back
+    # to its true extent -- the boundary of an eroded piece sits in flat paper
+    # and scores low no matter what it is.
+    n, lbl, stats, _ = cv2.connectedComponentsWithStats(cv2.erode(raw.astype(np.uint8), k), 8)
+    for i in range(1, n):
+        area = int(stats[i, cv2.CC_STAT_AREA])
+        if area < SHEEN_MIN_AREA * blob.size:
+            continue
+        grown = ((cv2.dilate((lbl == i).astype(np.uint8), k) > 0) & raw).astype(np.uint8)
+        rim = (cv2.dilate(grown, np.ones((3, 3), np.uint8)) - grown) > 0
+        if rim.any():
+            yield grown > 0, area, float(seg["edge"][rim].mean())
+
+
 def _sheen_free_bbox(seg, idx: int):
     """The blob's bounding box with any bridged-on desk sheen cut off, or None.
 
@@ -378,27 +406,14 @@ def _sheen_free_bbox(seg, idx: int):
     is fragmented, which showed up as two files shifting on a ~0% trim.
     """
     blob = seg["labels"] == idx
-    raw = seg["raw"] & blob
-    k = np.ones((2 * SHEEN_ERODE + 1,) * 2, np.uint8)
-    # Erode to part pieces that merely touch, then measure each piece grown back
-    # to its true extent -- the boundary of an eroded piece sits in flat paper
-    # and scores low no matter what it is.
-    n, lbl, stats, _ = cv2.connectedComponentsWithStats(cv2.erode(raw.astype(np.uint8), k), 8)
-    area_min = SHEEN_MIN_AREA * blob.size
     # Subtract what is *proven* to be sheen rather than keeping what is proven to
     # be card. Building it the other way round silently discarded every piece too
     # small to judge -- including the thin wedge a tilted card makes at a corner,
     # which shrank the box into a real print.
     sheen = np.zeros(blob.shape, bool)
     card = np.zeros(blob.shape, bool)
-    for i in range(1, n):
-        if stats[i, cv2.CC_STAT_AREA] < area_min:
-            continue
-        grown = ((cv2.dilate((lbl == i).astype(np.uint8), k) > 0) & raw).astype(np.uint8)
-        rim = (cv2.dilate(grown, np.ones((3, 3), np.uint8)) - grown) > 0
-        if not rim.any():
-            continue
-        (card if seg["edge"][rim].mean() >= CARD_EDGE_SHARP else sheen)[grown > 0] = True
+    for piece, _, sharp in _paper_pieces(seg, idx):
+        (card if sharp >= CARD_EDGE_SHARP else sheen)[piece] = True
     if not sheen.any() or not card.any():
         return None                                   # nothing to cut: blob stands
 
@@ -428,6 +443,19 @@ def _sheen_free_bbox(seg, idx: int):
     if kept_area < SHEEN_KEEP_MIN * blob_area:
         return None
     return int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max())
+
+
+def _sheen_free_labels(seg, idx: int):
+    """The blob cut down to its sheen-free box, as a label image where it is
+    label 1, or None if there is nothing to cut."""
+    box = _sheen_free_bbox(seg, idx)
+    if box is None:
+        return None
+    x0, x1, y0, y1 = box
+    blob = seg["labels"] == idx
+    trimmed = np.zeros(blob.shape, np.int32)
+    trimmed[y0:y1 + 1, x0:x1 + 1] = blob[y0:y1 + 1, x0:x1 + 1]
+    return trimmed if trimmed.any() else None
 
 
 def _card_quad(labels: np.ndarray, idx: int, sc: float):
@@ -515,6 +543,26 @@ def _blob_detection(labels: np.ndarray, idx: int, sc: float) -> Detection | None
     )
 
 
+def _card_detection(labels: np.ndarray, idx: int, sc: float) -> Detection | None:
+    """_blob_detection, preferring the blob's real corners when they look like
+    one card seen at an angle: minAreaRect circumscribes a keystoned card,
+    reading too wide and cropping it off-square. Only detect_print wants this --
+    detect_all_prints feeds align_multi, which wants each blob's minAreaRect tilt.
+
+    `rect_aspect` keeps the original measurement so the near-miss band, which
+    was calibrated on it, keeps classifying the same photos the same way.
+    """
+    d = _blob_detection(labels, idx, sc)
+    if d is None:
+        return None
+    d.rect_aspect = d.aspect
+    cq = _card_quad(labels, idx, sc)
+    if cq is not None:
+        d.quad, d.aspect = cq
+        d.cornered = True
+    return d
+
+
 def detect_print(path: str, size: int = 1100) -> Detection:
     """Find a single print by its white paper frame: bright *and* near-neutral.
 
@@ -533,21 +581,10 @@ def detect_print(path: str, size: int = 1100) -> Detection:
     if not big:
         return Detection()                            # no print found
 
-    idx = max(big, key=lambda i: seg["stats"][i, cv2.CC_STAT_AREA])
-    d = _blob_detection(seg["labels"], idx, seg["sc"])
+    idx = _largest_blob(seg)
+    d = _card_detection(seg["labels"], idx, seg["sc"])
     if d is None:
         return Detection(n_blobs=len(big))            # degenerate fit
-    # Prefer the blob's real corners when they look like one card seen at an
-    # angle: minAreaRect circumscribes a keystoned card, reading too wide and
-    # cropping it off-square. Only detect_print does this -- detect_all_prints
-    # feeds align_multi, which wants each blob's minAreaRect tilt.
-    # `rect_aspect` keeps the original measurement so the near-miss band, which
-    # was calibrated on it, keeps classifying the same photos the same way.
-    d.rect_aspect = d.aspect
-    cq = _card_quad(seg["labels"], idx, seg["sc"])
-    if cq is not None:
-        d.quad, d.aspect = cq
-        d.cornered = True
     # Count card-shaped blobs, not every bright one. The largest is the primary
     # print and always counts; a secondary blob counts only if it is itself
     # rectangular enough to be a real second print (>= PRINT_FILL), so a desk
@@ -577,25 +614,12 @@ def _trimmed_detection(seg, idx: int, raw: Detection):
     corner, against 1.576 / 0.998 once cut. `_sheen_free_bbox` already finds the
     right box -- this just measures inside it.
     """
-    box = _sheen_free_bbox(seg, idx)
-    if box is None:
+    labels = _sheen_free_labels(seg, idx)
+    if labels is None:
         return None
-    blob = seg["labels"] == idx
-    x0, x1, y0, y1 = box
-    trimmed = np.zeros_like(blob)
-    trimmed[y0:y1 + 1, x0:x1 + 1] = blob[y0:y1 + 1, x0:x1 + 1]
-    if not trimmed.any():
-        return None
-    labels = trimmed.astype(np.int32)
-    d = _blob_detection(labels, 1, seg["sc"])
-    if d is None:
-        return None
-    d.rect_aspect = d.aspect
-    cq = _card_quad(labels, 1, seg["sc"])
-    if cq is not None:
-        d.quad, d.aspect = cq
-        d.cornered = True
-    d.n_blobs = raw.n_blobs
+    d = _card_detection(labels, 1, seg["sc"])
+    if d is not None:
+        d.n_blobs = raw.n_blobs
     return d
 
 
@@ -689,15 +713,8 @@ def detect_all_prints(path: str, size: int = 1100) -> list[Detection]:
         # Cut any bridged-on desk sheen off the blob before measuring it, so the
         # crop drawn from these quads frames the prints and not the desk beside
         # them. The blob itself stands when no sheen can be told apart.
-        box = _sheen_free_bbox(seg, idx)
-        blob = (seg["labels"] == idx)
-        if box is not None:
-            x0, x1, y0, y1 = box
-            trimmed = np.zeros_like(blob)
-            trimmed[y0:y1 + 1, x0:x1 + 1] = blob[y0:y1 + 1, x0:x1 + 1]
-            d = _blob_detection(trimmed.astype(np.int32), 1, seg["sc"]) if trimmed.any() else None
-        else:
-            d = None
+        trimmed = _sheen_free_labels(seg, idx)
+        d = _blob_detection(trimmed, 1, seg["sc"]) if trimmed is not None else None
         if d is None:
             d = _blob_detection(seg["labels"], idx, seg["sc"])
         if d is None:
@@ -722,7 +739,33 @@ def detect_all_prints(path: str, size: int = 1100) -> list[Detection]:
             if d.area >= 0.25 * biggest or d.fill >= PRINT_FILL] or dets
 
 
-def _window_tilts(labels: np.ndarray, idx: int, min_frac: float = 0.005):
+# A hole smaller than this fraction of the blob's bounding box is ink or a speck,
+# not a print's picture area.
+WINDOW_MIN_FRAC = 0.005
+
+
+def paper_holes(paper: np.ndarray):
+    """The holes enclosed by a paper mask -- one per print's picture area.
+
+    Returns (mask cropped to its bounding box, hole labels, stats, centroids),
+    the last three as connectedComponentsWithStats gives them.
+
+    The flood fill seeds from a padded border, not the bbox corner: the corner
+    of a tilted blob's bbox can be *inside* the blob, and seeding there marks
+    the wrong region as exterior (cost a real debugging session in the
+    abandoned split_prints work this is salvaged from).
+    """
+    ys, xs = np.where(paper)
+    sub = paper[ys.min():ys.max() + 1, xs.min():xs.max() + 1].astype(np.uint8)
+    filled = np.pad(1 - sub, 1, constant_values=1)     # 1 = not paper
+    ffmask = np.zeros((filled.shape[0] + 2, filled.shape[1] + 2), np.uint8)
+    cv2.floodFill(filled, ffmask, (0, 0), 2)           # 2 = outside; 1 is left = enclosed
+    holes = (filled[1:-1, 1:-1] == 1).astype(np.uint8)
+    _, lbl, stats, cent = cv2.connectedComponentsWithStats(holes, 8)
+    return sub, lbl, stats, cent
+
+
+def _window_tilts(labels: np.ndarray, idx: int):
     """(tilt, area) for each rectangle-like photo window enclosed by one blob.
 
     A window is a print's own picture area, so its rectangle is the *card's*
@@ -737,22 +780,11 @@ def _window_tilts(labels: np.ndarray, idx: int, min_frac: float = 0.005):
     the border by bright print content comes out a ragged blob whose minAreaRect
     tilt means nothing.
     """
-    comp = (labels == idx).astype(np.uint8)
-    ys, xs = np.where(comp)
-    if len(ys) == 0:
-        return []
-    y0, y1, x0, x1 = ys.min(), ys.max(), xs.min(), xs.max()
-    sub = comp[y0:y1 + 1, x0:x1 + 1]
-    notpaper = np.pad((1 - sub).astype(np.uint8), 1, constant_values=1)
-    ffmask = np.zeros((notpaper.shape[0] + 2, notpaper.shape[1] + 2), np.uint8)
-    filled = notpaper.copy()
-    cv2.floodFill(filled, ffmask, (0, 0), 2)
-    holes = (((notpaper == 1) & (filled != 2))[1:-1, 1:-1]).astype(np.uint8)
-    n, lbl, stats, _ = cv2.connectedComponentsWithStats(holes, 8)
-    area_min = min_frac * sub.shape[0] * sub.shape[1]
+    sub, lbl, stats, _ = paper_holes(labels == idx)
+    area_min = WINDOW_MIN_FRAC * sub.size
 
     out = []
-    for i in range(1, n):
+    for i in range(1, len(stats)):
         area = stats[i, cv2.CC_STAT_AREA]
         if area <= area_min:
             continue
@@ -781,27 +813,12 @@ def count_windows(path: str, size: int = 1400) -> int | None:
     run 7-18. So a high count is proof of several prints, while a low count
     proves nothing -- which is why the caller treats only the high side as
     evidence.
-
-    The flood fill seeds from a padded border, not the bbox corner: the corner
-    of a tilted blob's bbox can be *inside* the blob, and seeding there marks
-    the wrong region as exterior (cost a real debugging session in the
-    abandoned split_prints work this is salvaged from).
     """
     seg = _segment_prints(path, size)
     if seg is None or not seg["big"]:
         return None
-    idx = max(seg["big"], key=lambda i: seg["stats"][i, cv2.CC_STAT_AREA])
-    comp = (seg["labels"] == idx).astype(np.uint8)
-    ys, xs = np.where(comp)
-    sub = comp[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
-    notpaper = np.pad((1 - sub).astype(np.uint8), 1, constant_values=1)
-    ffmask = np.zeros((notpaper.shape[0] + 2, notpaper.shape[1] + 2), np.uint8)
-    filled = notpaper.copy()
-    cv2.floodFill(filled, ffmask, (0, 0), 2)
-    holes = (((notpaper == 1) & (filled != 2))[1:-1, 1:-1]).astype(np.uint8) * 255
-    n, _, stats, _ = cv2.connectedComponentsWithStats(holes, 8)
-    return sum(1 for i in range(1, n)
-               if stats[i, 4] > 0.005 * sub.shape[0] * sub.shape[1])
+    sub, _, stats, _ = paper_holes(seg["labels"] == _largest_blob(seg))
+    return int((stats[1:, cv2.CC_STAT_AREA] > WINDOW_MIN_FRAC * sub.size).sum())
 
 
 def _edge_dirs(labels: np.ndarray, idx: int) -> list:
