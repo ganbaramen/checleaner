@@ -600,13 +600,7 @@ def _trimmed_detection(seg, idx: int, raw: Detection):
 
 
 def single_gate(det: Detection, args) -> bool:
-    """Is this blob confidently one card? Shape only -- see single_fit.
-
-    One copy, called from run() and from tools/detect.py, because the two have
-    already drifted apart once: the window backstop went into run() and was
-    never mirrored into the preview, which then reported "single" for two files
-    a real run demoted.
-    """
+    """Is this blob confidently one card? Shape only -- see single_fit."""
     if det is None or det.quad is None:
         return False
     # A fitted four-corner card (det.cornered) has already proved itself
@@ -645,6 +639,40 @@ def single_fit(det: Detection, args) -> tuple[bool, Detection]:
             and single_gate(det.sheen_free, args)):
         return True, det.sheen_free
     return False, det
+
+
+def classify(det: Detection, args, windows: int | None = None) -> str:
+    """The verdict on one photo: "single", "single?" (a near-miss) or "multi".
+
+    One copy, shared by run() and tools/detect.py. There used to be two, and the
+    preview lied: the photo-window backstop went into run() and was never
+    mirrored, so detect.py reported "single" for two files a real run demoted.
+
+    `windows` is count_windows()'s answer, and not optional in spirit: without
+    it this is only the shape half of the decision. run() asks for that half
+    first because a "multi" can't be changed by the count, so needn't pay for it.
+    """
+    single, _ = single_fit(det, args)
+    # Near-miss stays on the blob's own minAreaRect aspect, which is what this
+    # band was calibrated against; reading it off the corner fit instead pulls in
+    # photos that were classifying fine as multi-print.
+    near_miss = (det.quad is not None and det.n_blobs == 1
+                 and 1.40 <= det.rect_aspect <= 1.90)
+    # Photo-window backstop for a single card-shaped blob: several prints in a
+    # tidy row merge into one clean rectangle that can pass the tight single test
+    # outright (aspect in range, no seams for fill/solidity to catch -- this is
+    # exactly how a real 3-print row got cropped as one card) or land just
+    # outside it as a near-miss. Either way, a blob enclosing many photo windows
+    # can't be one card, so overrule it. Only the high side is evidence: a low
+    # count proves nothing (count_windows). Two thresholds, not one: overruling a
+    # *confident* card fit needs more evidence than overruling a near-miss,
+    # because the two mistakes cost different things (see CARD_WINDOWS). A real
+    # card whose picture is bright enough to segment as paper leaves specks
+    # rather than one window and can reach 7 of them.
+    if (single or near_miss) and windows is not None:
+        if windows >= (args.card_windows if single else args.multi_windows):
+            return "multi"
+    return "single" if single else "single?" if near_miss else "multi"
 
 
 def detect_all_prints(path: str, size: int = 1100) -> list[Detection]:
@@ -1480,7 +1508,241 @@ def _cached_measurement(row):
     return white_before, black_before, gain, clipped_pct, desk
 
 
+# The pass-2 stats a rerun carries forward from report.csv for a file it skips.
+_CARRIED_STATS = ("aspect", "fill", "solidity", "border_ratio", "align_tilt",
+                  "align_n", "align_crop", "reorient", "windows")
+
+
+def _already_done(files, good_dir, review_dir) -> dict:
+    """{name: "balanced" | "review"} for every file that already has an output.
+
+    A file already sitting in balanced/ or review/ produces the identical output
+    if reprocessed -- the pipeline is deterministic -- so redoing it is pure
+    waste. Existence checks only, made before pass 1 so it can skip *measuring*
+    these too, not just pass 2's crop/colour work.
+    """
+    done = {}
+    for name in files:
+        in_good = os.path.exists(os.path.join(good_dir, name))
+        in_review = os.path.exists(os.path.join(review_dir, name))
+        if in_good and not in_review:
+            done[name] = "balanced"
+        elif in_review and not in_good:
+            done[name] = "review"
+        # else: present in neither (normal) or both (stale duplicate from
+        # before a file got reclassified) -- either way, not cleanly
+        # resolved, so fall through and reprocess it. A duplicate gets
+        # cleaned up as a side effect of _save's stale-copy removal.
+    return done
+
+
+def _measure_file(path, r: Result, white_t, black_t, max_gain):
+    """Pass 1 for one photo: solve its levels, filling in `r`'s stats and flags.
+    Returns (gain, off, desk), with desk None when no desk is visible."""
+    thumb = Image.open(path)
+    thumb.thumbnail((1400, 1400))
+    rgb = np.asarray(thumb.convert("RGB")).astype(np.float32)
+    paper = paper_mask(path, rgb.shape[:2])
+    m = measure(rgb, paper=paper)
+    gain, off = solve_levels(rgb, m, white_t, black_t, paper=paper)
+
+    corrected = to_srgb(soft_shoulder(np.clip(to_linear(rgb) * gain + off, 0, None)))
+    after = measure(corrected, paper=paper)
+
+    r.stats = dict(
+        white_before=np.round(to_srgb(m.white), 1).tolist(),
+        black_before=np.round(to_srgb(m.black), 2).tolist(),
+        gain=np.round(gain, 3).tolist(),
+        clipped_pct=round(m.white_clipped * 100, 1),
+        desk=np.round(after.desk, 6).tolist() if after.desk is not None else None,
+    )
+    if m.white_clipped > 0.15:
+        r.flags.append(f"white reference {m.white_clipped*100:.0f}% clipped")
+    if gain.max() > max_gain or gain.min() < 1 / max_gain:
+        r.flags.append(f"extreme correction (gain {np.round(gain,2).tolist()})")
+    return gain, off, after.desk
+
+
+def _desk_target(desks: dict, white_t, black_t, args):
+    """The folder-wide desk tone to match, and which files to leave out of it.
+
+    Not every background is this batch's desk. Pale wood and a grey table are
+    warm and smooth enough to pass the desk test, and a photo whose prints fill
+    the frame has no desk at all -- what it reports is skin and clothing leaking
+    in. Matched anyway, all of them get dragged toward walnut, and since `apply`
+    raises the *whole* frame to that power it is the prints' midtones that pay
+    for it.
+
+    The test for "this isn't the desk" is the clamp that was already there: if
+    the damped curve can't reach the target without being cut off, there is
+    nothing sensible to match, so skip the gamma entirely rather than apply the
+    largest one allowed. Over chekis/main that is 6 files of 105 and no others
+    come close -- the two pale surfaces, the hand-held shot, and three frames
+    with no visible desk -- against 0.94-0.99 for every genuine desk photo.
+
+    One pass, not a loop: the target is a median, so dropping a handful of
+    outliers barely moves it ([60.9,41.7,29.6] -> [60.6,41.7,29.3]), and the
+    point is to stop correcting *those files*, not to protect the median.
+
+    `desks` is keyed by name, not a bare list, because the answer has to say
+    *which* files are foreign. Returns (target, foreign names); the target is
+    None when there is nothing to match or matching is off.
+    """
+    if not desks or args.desk_strength <= 0:
+        return None, set()
+
+    def solve(ds):
+        return np.median([np.clip((d - black_t) / (white_t - black_t), 1e-4, 0.999)
+                          for d in ds], axis=0)
+
+    target_u, foreign = solve(desks.values()), set()
+    if not args.match_foreign_desks:
+        for name, d in desks.items():
+            raw = desk_gamma(d, target_u, white_t, black_t,
+                             args.desk_strength, clamp=None)
+            if np.any(raw < DESK_CLAMP[0]) or np.any(raw > DESK_CLAMP[1]):
+                foreign.add(name)
+        core = [d for n, d in desks.items() if n not in foreign]
+        # Everything out of reach of everything else means the batch has no
+        # common surface to match to; then none of them is the odd one out.
+        if core:
+            target_u = solve(core)
+        else:
+            foreign = set()
+    print(f"desk target {np.round(to_srgb(black_t + target_u*(white_t-black_t)),1).tolist()}"
+          f" from {len(desks) - len(foreign)} images", flush=True)
+    for name in sorted(foreign):
+        print(f"  {name:<34} background isn't this batch's desk "
+              f"(reads {to_srgb(desks[name]).mean():.0f} against the batch's "
+              f"{np.median([to_srgb(d).mean() for d in desks.values()]):.0f})"
+              " - desk matching skipped", flush=True)
+    return target_u, foreign
+
+
+def _carry_forward(r: Result, old) -> None:
+    """Fill `r` in from a skipped file's previous report.csv row, if it has one."""
+    if not old:
+        r.kind = "skipped"
+        return
+    r.kind = old.get("kind") or r.kind
+    for flag in (f.strip() for f in old.get("flags", "").split(";")):
+        if flag and flag not in r.flags:
+            r.flags.append(flag)
+    for k in _CARRIED_STATS:
+        v = old.get(k)
+        if v not in (None, ""):
+            r.stats[k] = v
+
+
+def _crop_single(img: np.ndarray, det: Detection, r: Result, args) -> np.ndarray:
+    """Crop, deskew and orient a photo holding one print."""
+    r.stats.update(aspect=round(det.aspect, 3), fill=round(det.fill, 3))
+    quad, insets = trim_desk(img, det.quad)
+    crop, ratio = orient(warp(img, quad, args.width))
+    r.stats.update(trim=insets, border_ratio=round(ratio, 2))
+
+    # did the trim actually clear the desk?
+    left = residual_desk(crop)
+    worst = max(left.values())
+    if worst > args.max_residual:
+        r.flags.append(f"desk still on {max(left, key=left.get)} edge (~{worst}px)")
+    if ratio < args.min_border_ratio:
+        r.flags.append(f"orientation uncertain (border ratio {ratio:.2f})")
+    return crop
+
+
+def _level_multi(path, rgb8: np.ndarray, img: np.ndarray, det: Detection,
+                 near_miss: bool, r: Result, args) -> np.ndarray:
+    """Level, turn and crop a photo that isn't confidently one print.
+
+    Several prints, or one blob whose shape is nowhere near a single card (two
+    prints side by side merge into one wide blob): an ordinary multi-print shot.
+    Only a near-miss -- roughly card-shaped but failing the tight test, and not
+    overruled by the window backstop -- is worth a human look, because that is
+    what a genuinely bad single-card fit looks like.
+    """
+    r.kind = "multi"
+    # align_multi only levels; the content turn (a quarter or half turn so the
+    # frame isn't left sideways) is decided *first* and folded into the alignment
+    # warp, because the crop shape is picked from CROP_ASPECTS for the final
+    # orientation -- turning after cropping would flip a chosen 16:9 into 9:16.
+    # It is read off the *uncorrected* frame: the face model wants a naturally
+    # exposed photo, and pushing the whites to 238.8 first costs it detections
+    # (one frame scored 2 faces at 1.81 raw but only 1 at 0.64 corrected, and so
+    # turned the wrong way). Every known-orientation file agrees on both, so this
+    # only adds.
+    turn = (0 if args.no_reorient else
+            content_rotation(cv2.cvtColor(rgb8, cv2.COLOR_RGB2BGR)))
+    if near_miss:
+        r.kind = "single?"
+        r.stats.update(aspect=round(det.aspect, 3), fill=round(det.fill, 3),
+                       solidity=round(det.solidity, 3))
+    if turn:
+        r.stats["reorient"] = turn * 90
+    # Level and crop a near-miss too, rather than leaving it whole. Nothing here
+    # can tell a badly-fitted single card from several prints overlapped into a
+    # card-shaped pile -- windows, fill and solidity all overlap between the two
+    # -- and every near-miss in this library turned out to be the latter.
+    # Cropping costs little if the guess is wrong: a levelled frame around one
+    # card, not a mangled one.
+    aligned = align_multi(img, detect_all_prints(path), turn=turn)
+    if aligned is not None:
+        img, align_stats = aligned
+        if not near_miss:
+            r.kind = "aligned"
+        r.stats.update(align_stats)
+        return img
+    if turn:                                # align declined: turn the frame whole
+        img = np.ascontiguousarray(np.rot90(img, turn))
+    # A near-miss is only worth a human look when *nothing* could be done with
+    # the frame. Levelled and cropped, it is a good multi-print result whether or
+    # not the card guess was right -- 11 of them in one batch, every one fine.
+    # Left whole, the pipeline has applied no geometry at all, so if it really
+    # was one card badly fitted, nothing downstream recovers it. That is the case
+    # this band exists to surface, and `kind` records the near-miss either way.
+    if near_miss:
+        r.flags.append(
+            f"left whole (fit rejected: aspect {det.aspect:.3f}, "
+            f"fill {det.fill:.3f}, solidity {det.solidity:.3f})")
+    return img
+
+
+def _frame(path, rgb8: np.ndarray, img: np.ndarray, r: Result, args) -> np.ndarray:
+    """The geometry half of pass 2: decide what the photo holds and crop to it."""
+    if args.no_crop:
+        r.kind = "nocrop"
+        return img
+    det = detect_print(path)
+    verdict = classify(det, args)
+    if verdict != "multi":
+        wins = count_windows(path)
+        if wins is not None:
+            r.stats["windows"] = wins
+            verdict = classify(det, args, wins)
+    if verdict == "single":
+        # the glare-trimmed fit, if that is what got it accepted
+        return _crop_single(img, single_fit(det, args)[1], r, args)
+    return _level_multi(path, rgb8, img, det, verdict == "single?", r, args)
+
+
+def _save(path, img: np.ndarray, r: Result, good_dir, review_dir, quality) -> str:
+    """Write one finished photo to balanced/ or review/. Returns which."""
+    dest_dir, other_dir = ((review_dir, good_dir) if _needs_review(r.flags)
+                           else (good_dir, review_dir))
+    # a reprocess (--force, or a code change) can reclassify a file -- drop any
+    # stale copy left in the other directory so it isn't duplicated across both
+    stale = os.path.join(other_dir, r.name)
+    if os.path.exists(stale):
+        os.remove(stale)
+    dest = os.path.join(dest_dir, r.name)
+    cv2.imwrite(dest, img, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    _copy_exif(path, dest, img.shape[1], img.shape[0])
+    return os.path.basename(dest_dir)
+
+
 def run(args) -> int:
+    """Two passes over a folder: measure everything, because the desk target is
+    folder-wide, then correct, frame and save each photo."""
     src = args.folder
     files = sorted(f for f in os.listdir(src)
                    if os.path.splitext(f)[1].lower() in EXTS
@@ -1494,32 +1756,15 @@ def run(args) -> int:
     out_root = args.out or src
     good_dir = os.path.join(out_root, "balanced")
     review_dir = os.path.join(out_root, "review")
+    report = os.path.join(out_root, "report.csv")
 
-    # A file already sitting in balanced/ or review/ produces the identical
-    # output if reprocessed -- the pipeline is deterministic -- so redoing it
-    # is pure waste. Computed up front (existence checks only, no directories
-    # created yet) so pass 1 can skip *measuring* these too, not just pass 2's
-    # crop/colour work -- reusing their prior white/black/gain/desk numbers
-    # from report.csv instead. --force ignores all of this and treats every
-    # file as new.
-    prior = {} if args.force else _read_prior_report(os.path.join(out_root, "report.csv"))
-    already_done = {}
-    for name in files:
-        in_good = os.path.exists(os.path.join(good_dir, name))
-        in_review = os.path.exists(os.path.join(review_dir, name))
-        if in_good and not in_review:
-            already_done[name] = "balanced"
-        elif in_review and not in_good:
-            already_done[name] = "review"
-        # else: present in neither (normal) or both (stale duplicate from
-        # before a file got reclassified) -- either way, not cleanly
-        # resolved, so fall through and reprocess it. A duplicate gets
-        # cleaned up as a side effect of the stale-copy removal below.
-
-    cached = {} if args.force else {
-        name: c for name in files if name in already_done
-        for c in [_cached_measurement(prior.get(name))] if c is not None
-    }
+    # --force ignores everything a previous run left and treats every file as new
+    prior, already_done, cached = {}, {}, {}
+    if not args.force:
+        prior = _read_prior_report(report)
+        already_done = _already_done(files, good_dir, review_dir)
+        cached = {name: c for name in already_done
+                  if (c := _cached_measurement(prior.get(name))) is not None}
 
     # -- pass 1: measure and solve every image not read from cache ----------
     if cached:
@@ -1527,260 +1772,60 @@ def run(args) -> int:
               f"({len(cached)} unchanged, reusing prior measurements)", flush=True)
     else:
         print(f"measuring {len(files)} images", flush=True)
-    # desks is keyed by name, not a bare list: the foreign-background check
-    # below has to say *which* files to leave out, not just how many.
     solved, results, desks = {}, {}, {}
     for name in files:
-        r = Result(name)
+        r = results[name] = Result(name)
         if name in cached:
             white_before, black_before, gain, clipped_pct, desk = cached[name]
             r.stats = dict(white_before=white_before, black_before=black_before,
-                            gain=gain.tolist(), clipped_pct=clipped_pct,
-                            desk=desk.tolist() if desk is not None else None)
-            results[name] = r
-            if desk is not None:
-                desks[name] = desk
-            continue
+                           gain=gain.tolist(), clipped_pct=clipped_pct,
+                           desk=desk.tolist() if desk is not None else None)
+        else:
+            gain, off, desk = _measure_file(os.path.join(src, name), r,
+                                            white_t, black_t, args.max_gain)
+            solved[name] = (gain, off)
+        if desk is not None:
+            desks[name] = desk
 
-        path = os.path.join(src, name)
-        thumb = Image.open(path)
-        thumb.thumbnail((1400, 1400))
-        rgb = np.asarray(thumb.convert("RGB")).astype(np.float32)
-        paper = paper_mask(path, rgb.shape[:2])
-        m = measure(rgb, paper=paper)
-        gain, off = solve_levels(rgb, m, white_t, black_t, paper=paper)
-
-        corrected = to_srgb(soft_shoulder(np.clip(to_linear(rgb) * gain + off, 0, None)))
-        after = measure(corrected, paper=paper)
-        solved[name] = (gain, off, after.desk)
-        if after.desk is not None:
-            desks[name] = after.desk
-
-        r.stats = dict(
-            white_before=np.round(to_srgb(m.white), 1).tolist(),
-            black_before=np.round(to_srgb(m.black), 2).tolist(),
-            gain=np.round(gain, 3).tolist(),
-            clipped_pct=round(m.white_clipped * 100, 1),
-            desk=np.round(after.desk, 6).tolist() if after.desk is not None else None,
-        )
-        if m.white_clipped > 0.15:
-            r.flags.append(f"white reference {m.white_clipped*100:.0f}% clipped")
-        if gain.max() > args.max_gain or gain.min() < 1 / args.max_gain:
-            r.flags.append(f"extreme correction (gain {np.round(gain,2).tolist()})")
-        results[name] = r
-
-    # -- folder-wide desk target -------------------------------------------
-    # Not every background is this batch's desk. Pale wood and a grey table are
-    # warm and smooth enough to pass the desk test, and a photo whose prints fill
-    # the frame has no desk at all -- what it reports is skin and clothing
-    # leaking in. Matched anyway, all of them get dragged toward walnut, and
-    # since `apply` raises the *whole* frame to that power it is the prints'
-    # midtones that pay for it.
-    #
-    # The test for "this isn't the desk" is the clamp that was already there: if
-    # the damped curve can't reach the target without being cut off, there is
-    # nothing sensible to match, so skip the gamma entirely rather than apply the
-    # largest one allowed. Over chekis/main that is 6 files of 105 and no others
-    # come close -- the two pale surfaces, the hand-held shot, and three frames
-    # with no visible desk -- against 0.94-0.99 for every genuine desk photo.
-    #
-    # One pass, not a loop: the target is a median, so dropping a handful of
-    # outliers barely moves it ([60.9,41.7,29.6] -> [60.6,41.7,29.3]), and the
-    # point is to stop correcting *those files*, not to protect the median.
-    target_u, foreign = None, set()
-    if desks and args.desk_strength > 0:
-        def solve(ds):
-            return np.median([np.clip((d - black_t) / (white_t - black_t), 1e-4, 0.999)
-                              for d in ds], axis=0)
-
-        target_u = solve(desks.values())
-        if not args.match_foreign_desks:
-            for name, d in desks.items():
-                raw = desk_gamma(d, target_u, white_t, black_t,
-                                 args.desk_strength, clamp=None)
-                if np.any(raw < DESK_CLAMP[0]) or np.any(raw > DESK_CLAMP[1]):
-                    foreign.add(name)
-            core = [d for n, d in desks.items() if n not in foreign]
-            # Everything out of reach of everything else means the batch has no
-            # common surface to match to; then none of them is the odd one out.
-            if core:
-                target_u = solve(core)
-            else:
-                foreign = set()
-        print(f"desk target {np.round(to_srgb(black_t + target_u*(white_t-black_t)),1).tolist()}"
-              f" from {len(desks) - len(foreign)} images", flush=True)
-        for name in sorted(foreign):
-            print(f"  {name:<34} background isn't this batch's desk "
-                  f"(reads {to_srgb(desks[name]).mean():.0f} against the batch's "
-                  f"{np.median([to_srgb(d).mean() for d in desks.values()]):.0f})"
-                  " - desk matching skipped", flush=True)
-    for name in files:
-        if name in results:
-            results[name].stats["desk_match"] = (
-                "foreign" if name in foreign else "matched" if name in desks else "")
+    target_u, foreign = _desk_target(desks, white_t, black_t, args)
+    for name, r in results.items():
+        r.stats["desk_match"] = (
+            "foreign" if name in foreign else "matched" if name in desks else "")
 
     if args.dry_run:
-        for name in files:
-            r = results[name]
+        for name, r in results.items():
             print(f"  {name}  gain={r.stats['gain']}  {'; '.join(r.flags) or 'ok'}")
         return 0
 
     os.makedirs(good_dir, exist_ok=True)
     os.makedirs(review_dir, exist_ok=True)
-    n_skipped = 0
 
     # -- pass 2: apply, crop, orient ---------------------------------------
-    for name in files:
-        r = results[name]
-
-        if not args.force and name in already_done:
-            n_skipped += 1
-            old = prior.get(name)
-            if old:
-                r.kind = old.get("kind") or r.kind
-                for flag in (f.strip() for f in old.get("flags", "").split(";")):
-                    if flag and flag not in r.flags:
-                        r.flags.append(flag)
-                for k in ("aspect", "fill", "solidity", "border_ratio", "align_tilt",
-                          "align_n", "align_crop", "reorient", "windows"):
-                    v = old.get(k)
-                    if v not in (None, ""):
-                        r.stats[k] = v
-            else:
-                r.kind = "skipped"
+    for name, r in results.items():
+        if name in already_done:
+            _carry_forward(r, prior.get(name))
             print(f"  {name:<34} {r.kind:<7} -> {already_done[name]:<8} "
                   "(unchanged, already processed)", flush=True)
             continue
 
         path = os.path.join(src, name)
-        gain, off, desk = solved[name]
-        gamma = (desk_gamma(desk, target_u, white_t, black_t, args.desk_strength)
-                 if (desk is not None and target_u is not None
-                     and name not in foreign) else None)
+        gain, off = solved[name]
+        gamma = None
+        if target_u is not None and name in desks and name not in foreign:
+            gamma = desk_gamma(desks[name], target_u, white_t, black_t, args.desk_strength)
 
         rgb8 = np.asarray(Image.open(path).convert("RGB"))
         img = cv2.cvtColor(apply(rgb8, gain, off, gamma, white_t, black_t), cv2.COLOR_RGB2BGR)
+        img = _frame(path, rgb8, img, r, args)
+        dest = _save(path, img, r, good_dir, review_dir, args.quality)
+        print(f"  {name:<34} {r.kind:<7} -> {dest:<8} {'; '.join(r.flags) or 'ok'}", flush=True)
 
-        if not args.no_crop:
-            det = detect_print(path)
-            single, det = single_fit(det, args)
-            # Near-miss stays on the blob's own minAreaRect aspect, which is what
-            # this band was calibrated against; reading it off the corner fit
-            # instead pulls in photos that were classifying fine as multi-print.
-            near_miss = (det.quad is not None and det.n_blobs == 1
-                         and 1.40 <= det.rect_aspect <= 1.90)
-            # Photo-window backstop for a single card-shaped blob: several prints
-            # in a tidy row merge into one clean rectangle that can pass the tight
-            # single test outright (aspect in range, no seams for fill/solidity to
-            # catch -- this is exactly how a real 3-print row got cropped as one
-            # card) or land just outside it as a near-miss. Either way, a blob
-            # enclosing many photo windows can't be one card, so overrule it. Only
-            # the high side is evidence: a low count proves nothing (count_windows).
-            # Two thresholds, not one: overruling a *confident* card fit needs
-            # more evidence than overruling a near-miss, because the two mistakes
-            # cost different things (see CARD_WINDOWS). A real card whose picture
-            # is bright enough to segment as paper leaves specks rather than one
-            # window and can reach 7 of them.
-            if single or near_miss:
-                wins = count_windows(path)
-                if wins is not None:
-                    r.stats["windows"] = wins
-                    if wins >= (args.card_windows if single else args.multi_windows):
-                        single = near_miss = False
-            if single:
-                r.stats.update(aspect=round(det.aspect, 3), fill=round(det.fill, 3))
-                quad, insets = trim_desk(img, det.quad)
-                crop = warp(img, quad, args.width)
-                crop, ratio = orient(crop)
-                r.stats.update(trim=insets, border_ratio=round(ratio, 2))
-
-                # did the trim actually clear the desk?
-                left = residual_desk(crop)
-                worst = max(left.values())
-                if worst > args.max_residual:
-                    r.flags.append(f"desk still on {max(left, key=left.get)} edge (~{worst}px)")
-                if ratio < args.min_border_ratio:
-                    r.flags.append(f"orientation uncertain (border ratio {ratio:.2f})")
-                img = crop
-            else:
-                # Several prints, or one blob whose shape is nowhere near a single
-                # card (two prints side by side merge into one wide blob): an
-                # ordinary multi-print shot. Only a near-miss — roughly card-shaped
-                # but failing the tight test, and not overruled by the window
-                # backstop above — is worth a human look, because that is what a
-                # genuinely bad single-card fit looks like.
-                r.kind = "multi"
-                # align_multi only levels; the content turn (a quarter or half
-                # turn so the frame isn't left sideways) is decided *first* and
-                # folded into the alignment warp, because the crop shape is
-                # picked from CROP_ASPECTS for the final orientation -- turning
-                # after cropping would flip a chosen 16:9 into 9:16
-                # ...read off the *uncorrected* frame: the face model wants a
-                # naturally exposed photo, and pushing the whites to 238.8 first
-                # costs it detections (one frame scored 2 faces at 1.81 raw but
-                # only 1 at 0.64 corrected, and so turned the wrong way). Every
-                # known-orientation file agrees on both, so this only adds.
-                turn = (0 if args.no_reorient else
-                        content_rotation(cv2.cvtColor(rgb8, cv2.COLOR_RGB2BGR)))
-                if near_miss:
-                    r.kind = "single?"
-                    r.stats.update(aspect=round(det.aspect, 3), fill=round(det.fill, 3),
-                                   solidity=round(det.solidity, 3))
-                # Level and crop a near-miss too, rather than leaving it whole.
-                # Nothing here can tell a badly-fitted single card from several
-                # prints overlapped into a card-shaped pile -- windows, fill and
-                # solidity all overlap between the two -- and every near-miss in
-                # this library turned out to be the latter. Cropping costs
-                # little if the guess is wrong (a levelled frame around one card,
-                # not a mangled one) and the flag still sends it to review, so
-                # the human look this band exists for is unchanged.
-                aligned = align_multi(img, detect_all_prints(path), turn=turn)
-                if aligned is not None:
-                    img, align_stats = aligned
-                    if not near_miss:
-                        r.kind = "aligned"
-                    r.stats.update(align_stats)
-                    if turn:
-                        r.stats["reorient"] = turn * 90
-                    turn = 0                # already folded into the warp
-                if turn:                    # single? / align declined: turn whole
-                    img = np.ascontiguousarray(np.rot90(img, turn))
-                    r.stats["reorient"] = turn * 90
-                # A near-miss is only worth a human look when *nothing* could be
-                # done with the frame. Levelled and cropped, it is a good
-                # multi-print result whether or not the card guess was right --
-                # 11 of them in one batch, every one fine. Left whole, the
-                # pipeline has applied no geometry at all, so if it really was
-                # one card badly fitted, nothing downstream recovers it. That is
-                # the case this band exists to surface, and `kind` records the
-                # near-miss either way.
-                if near_miss and aligned is None:
-                    r.flags.append(
-                        f"left whole (fit rejected: aspect {det.aspect:.3f}, "
-                        f"fill {det.fill:.3f}, solidity {det.solidity:.3f})")
-        else:
-            r.kind = "nocrop"
-
-        dest_dir = review_dir if _needs_review(r.flags) else good_dir
-        # a reprocess (--force, or a code change) can reclassify a file --
-        # drop any stale copy left in the other directory so it isn't
-        # duplicated across both
-        stale = os.path.join(good_dir if dest_dir is review_dir else review_dir, name)
-        if os.path.exists(stale):
-            os.remove(stale)
-        dest = os.path.join(dest_dir, name)
-        cv2.imwrite(dest, img, [cv2.IMWRITE_JPEG_QUALITY, args.quality])
-        _copy_exif(path, dest, img.shape[1], img.shape[0])
-
-        note = "; ".join(r.flags) if r.flags else "ok"
-        print(f"  {name:<34} {r.kind:<7} -> {os.path.basename(dest_dir):<8} {note}", flush=True)
-
-    _write_report(os.path.join(out_root, "report.csv"), files, results)
+    _write_report(report, files, results)
     _write_review_notes(review_dir, files, results)
     n_review = sum(1 for r in results.values() if _needs_review(r.flags))
-    skip_note = f" ({n_skipped} unchanged, skipped)" if n_skipped else ""
+    skip_note = f" ({len(already_done)} unchanged, skipped)" if already_done else ""
     print(f"\n{len(files) - n_review} in balanced/, {n_review} in review/{skip_note}")
-    print(f"report: {os.path.join(out_root, 'report.csv')}")
+    print(f"report: {report}")
     if n_review:
         print(f"review notes: {os.path.join(review_dir, 'report.txt')}")
     return 0

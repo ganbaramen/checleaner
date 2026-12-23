@@ -37,9 +37,8 @@ import checleaner
 from checleaner import (measure, solve_levels, to_linear, to_srgb, soft_shoulder,
                         detect_print, detect_all_prints, align_multi, warp, orient,
                         build_parser, content_rotation, count_windows,
-                        single_fit, _needs_review, trim_desk,
+                        single_fit, classify, _needs_review, trim_desk,
                         _cached_measurement, run, ASPECT)
-from tools.detect import classify   # the single/single?/multi gate, one copy
 from _harness import skip, run_tests
 
 

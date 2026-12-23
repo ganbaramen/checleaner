@@ -34,29 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import checleaner
 from checleaner import (build_parser, detect_print, detect_all_prints,
                         align_multi, warp, orient, trim_desk, count_windows,
-                        single_fit)
-
-
-def classify(det, d, windows=None) -> str:
-    """run()'s single / near-miss / multi decision for one Detection, kept
-    byte-for-byte in step with the branch in run() -- if that changes, change
-    this too, or the preview lies.
-
-    It did lie: the photo-window backstop was added to run() and never mirrored
-    here, so this reported "single" for two files a real run demoted to multi.
-    Hence `windows` is not optional in spirit -- pass the count, or the answer
-    is only the pre-backstop half of the decision. The shape half is now
-    `single_fit()`, imported rather than restated, so it can't drift again.
-    """
-    single, _ = single_fit(det, d)
-    near_miss = (det.quad is not None and det.n_blobs == 1
-                 and 1.40 <= det.rect_aspect <= 1.90)
-    if (single or near_miss) and windows is not None:
-        if windows >= (d.card_windows if single else d.multi_windows):
-            single = near_miss = False
-    if single:
-        return "single"
-    return "single?" if near_miss else "multi"
+                        single_fit, classify)
 
 
 def sheen_report(path: str) -> str:
