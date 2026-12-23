@@ -471,6 +471,24 @@ function clipToBox(poly, [x0, y0, x1, y1]) {
   return flat;
 }
 
+/* Visit every pixel of `mask` 4-connected to `start`, marking each in `seen`,
+   and return how many there were. `stack` is scratch, at least as long as the
+   mask; the caller owns it so labelling many components allocates it once. */
+function flood(mask, w, h, start, seen, stack, visit) {
+  let top = 0, count = 0;
+  stack[top++] = start; seen[start] = 1;
+  while (top) {
+    const i = stack[--top], x = i % w, y = (i / w) | 0;
+    count++;
+    if (visit) visit(i, x, y);
+    if (x > 0     && mask[i - 1] && !seen[i - 1]) { seen[i - 1] = 1; stack[top++] = i - 1; }
+    if (x < w - 1 && mask[i + 1] && !seen[i + 1]) { seen[i + 1] = 1; stack[top++] = i + 1; }
+    if (y > 0     && mask[i - w] && !seen[i - w]) { seen[i - w] = 1; stack[top++] = i - w; }
+    if (y < h - 1 && mask[i + w] && !seen[i + w]) { seen[i + w] = 1; stack[top++] = i + w; }
+  }
+  return count;
+}
+
 /* One-dimensional box blur over a float plane, horizontal or vertical. */
 function boxBlur(src, w, h, r, horiz) {
   const out = new Float32Array(src.length);
@@ -502,16 +520,8 @@ function sheenFreeBox(label, raw, edge, w, h, blob) {
   const pieces = [];
   for (let s = 0; s < n; s++) {
     if (!er[s] || seen[s]) continue;
-    let top = 0; const idx = [];
-    stack[top++] = s; seen[s] = 1;
-    while (top) {
-      const i = stack[--top]; idx.push(i);
-      const x = i % w, y = (i / w) | 0;
-      if (x > 0     && er[i - 1] && !seen[i - 1]) { seen[i - 1] = 1; stack[top++] = i - 1; }
-      if (x < w - 1 && er[i + 1] && !seen[i + 1]) { seen[i + 1] = 1; stack[top++] = i + 1; }
-      if (y > 0     && er[i - w] && !seen[i - w]) { seen[i - w] = 1; stack[top++] = i - w; }
-      if (y < h - 1 && er[i + w] && !seen[i + w]) { seen[i + w] = 1; stack[top++] = i + w; }
-    }
+    const idx = [];
+    flood(er, w, h, s, seen, stack, i => idx.push(i));
     if (idx.length >= SHEEN_MIN_AREA * n) pieces.push(idx);
   }
   if (pieces.length < 2) return null;
@@ -627,22 +637,15 @@ function detectPrint(data, w, h) {
     // next one, and `label` is read back (countWindows, sheenFreeBox, the paper
     // mask) as if ids were unique
     const id = ++nextId;
-    let top = 0, count = 0;
     let bx0 = w, by0 = h, bx1 = -1, by1 = -1;
-    stack[top++] = s; seen[s] = 1; label[s] = id;
     const pts = [];
-    while (top) {
-      const i = stack[--top]; count++;
-      const x = i % w, y = (i / w) | 0;
+    const count = flood(cleaned, w, h, s, seen, stack, (i, x, y) => {
+      label[i] = id;
       if (x < bx0) bx0 = x; if (x > bx1) bx1 = x;
       if (y < by0) by0 = y; if (y > by1) by1 = y;
       if (x === 0 || y === 0 || x === w - 1 || y === h - 1 || !cleaned[i - 1] ||
           !cleaned[i + 1] || !cleaned[i - w] || !cleaned[i + w]) pts.push(x, y);
-      if (x > 0     && cleaned[i - 1] && !seen[i - 1]) { seen[i - 1] = 1; label[i - 1] = id; stack[top++] = i - 1; }
-      if (x < w - 1 && cleaned[i + 1] && !seen[i + 1]) { seen[i + 1] = 1; label[i + 1] = id; stack[top++] = i + 1; }
-      if (y > 0     && cleaned[i - w] && !seen[i - w]) { seen[i - w] = 1; label[i - w] = id; stack[top++] = i - w; }
-      if (y < h - 1 && cleaned[i + w] && !seen[i + w]) { seen[i + w] = 1; label[i + w] = id; stack[top++] = i + w; }
-    }
+    });
     if (count > 0.03 * n) blobs.push({ count, pts, id, bbox: [bx0, by0, bx1, by1] });
   }
   if (!blobs.length) return { quad: null, blobs: 0, all: [], windows: 0, paper: null };
@@ -779,39 +782,15 @@ function countWindows(label, w, blobId, bbox) {
   for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++)
     if (label[(by0 + y) * w + (bx0 + x)] === blobId) notPaper[(y + 1) * pw + (x + 1)] = 0;
 
-  const filled = notPaper.slice();
-  const stack = new Int32Array(pw * ph);
-  let top = 0;
-  stack[top++] = 0; filled[0] = 2;
-  while (top) {
-    const i = stack[--top];
-    const x = i % pw, y = (i / pw) | 0;
-    if (x > 0      && notPaper[i - 1]  === 1 && filled[i - 1]  !== 2) { filled[i - 1]  = 2; stack[top++] = i - 1; }
-    if (x < pw - 1 && notPaper[i + 1]  === 1 && filled[i + 1]  !== 2) { filled[i + 1]  = 2; stack[top++] = i + 1; }
-    if (y > 0      && notPaper[i - pw] === 1 && filled[i - pw] !== 2) { filled[i - pw] = 2; stack[top++] = i - pw; }
-    if (y < ph - 1 && notPaper[i + pw] === 1 && filled[i + pw] !== 2) { filled[i + pw] = 2; stack[top++] = i + pw; }
-  }
-  const holes = new Uint8Array(pw * ph);
-  for (let i = 0; i < pw * ph; i++)
-    holes[i] = (notPaper[i] === 1 && filled[i] !== 2) ? 1 : 0;
+  const stack = new Int32Array(pw * ph), outside = new Uint8Array(pw * ph);
+  flood(notPaper, pw, ph, 0, outside, stack);
+  const holes = notPaper.map((v, i) => v && !outside[i] ? 1 : 0);
 
   const seen = new Uint8Array(pw * ph);
   const areaMin = 0.005 * bw * bh;
   let n = 0;
-  for (let s = 0; s < pw * ph; s++) {
-    if (!holes[s] || seen[s]) continue;
-    let cTop = 0, count = 0;
-    stack[cTop++] = s; seen[s] = 1;
-    while (cTop) {
-      const i = stack[--cTop]; count++;
-      const x = i % pw, y = (i / pw) | 0;
-      if (x > 0      && holes[i - 1]  && !seen[i - 1])  { seen[i - 1]  = 1; stack[cTop++] = i - 1; }
-      if (x < pw - 1 && holes[i + 1]  && !seen[i + 1])  { seen[i + 1]  = 1; stack[cTop++] = i + 1; }
-      if (y > 0      && holes[i - pw] && !seen[i - pw]) { seen[i - pw] = 1; stack[cTop++] = i - pw; }
-      if (y < ph - 1 && holes[i + pw] && !seen[i + pw]) { seen[i + pw] = 1; stack[cTop++] = i + pw; }
-    }
-    if (count > areaMin) n++;
-  }
+  for (let s = 0; s < pw * ph; s++)
+    if (holes[s] && !seen[s] && flood(holes, pw, ph, s, seen, stack) > areaMin) n++;
   return { windows: n };
 }
 
@@ -1417,19 +1396,11 @@ function paperBbox(rc, bbox) {
   let kx0 = Infinity, ky0 = Infinity, kx1 = -Infinity, ky1 = -Infinity, kept = 0;
   for (let s = 0; s < n; s++) {
     if (!pm[s] || seen[s]) continue;
-    let top = 0, cnt = 0, cx0 = sw, cy0 = sh, cx1 = -1, cy1 = -1;
-    const members = [];
-    stack[top++] = s; seen[s] = 1;
-    while (top) {
-      const i = stack[--top]; cnt++; members.push(i);
-      const x = i % sw, y = (i / sw) | 0;
+    let cx0 = sw, cy0 = sh, cx1 = -1, cy1 = -1;
+    const cnt = flood(pm, sw, sh, s, seen, stack, (i, x, y) => {
       if (x < cx0) cx0 = x; if (x > cx1) cx1 = x;
       if (y < cy0) cy0 = y; if (y > cy1) cy1 = y;
-      if (x > 0      && pm[i - 1]  && !seen[i - 1])  { seen[i - 1]  = 1; stack[top++] = i - 1; }
-      if (x < sw - 1 && pm[i + 1]  && !seen[i + 1])  { seen[i + 1]  = 1; stack[top++] = i + 1; }
-      if (y > 0      && pm[i - sw] && !seen[i - sw]) { seen[i - sw] = 1; stack[top++] = i - sw; }
-      if (y < sh - 1 && pm[i + sw] && !seen[i + sw]) { seen[i + sw] = 1; stack[top++] = i + sw; }
-    }
+    });
     if (cnt < 50) continue;
     if (cx1 < bx0 || cx0 > bx1 || cy1 < by0 || cy0 > by1) continue;   // not on the pile
     kept += cnt;
