@@ -34,11 +34,8 @@ hangs on the second, and the page swallows exceptions into its status line, so a
 silent JS error otherwise looks like a clean run. This waits on all three and
 reports page errors loudly.
 """
-import os
-import re
 import sys
 import csv
-import json
 import base64
 import pathlib
 import argparse

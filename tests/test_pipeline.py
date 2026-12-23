@@ -40,19 +40,7 @@ from checleaner import (measure, solve_levels, to_linear, to_srgb, soft_shoulder
                         single_fit, _needs_review, trim_desk,
                         _cached_measurement, run, ASPECT)
 from tools.detect import classify   # the single/single?/multi gate, one copy
-
-
-class _Skip(Exception):
-    pass
-
-
-def skip(msg):
-    """Skip that works both standalone (caught by the runner below) and under
-    pytest (where it should register as a real skip, not a failure)."""
-    if "pytest" in sys.modules:
-        import pytest
-        pytest.skip(msg)
-    raise _Skip(msg)
+from _harness import skip, run_tests
 
 
 DEFAULTS = build_parser().parse_args(["."])   # the CLI's own thresholds
@@ -1144,20 +1132,4 @@ def test_rerun_skips_measuring_unchanged_files():
 
 
 if __name__ == "__main__":
-    tests = [(n, f) for n, f in sorted(globals().items())
-             if n.startswith("test_") and callable(f)]
-    failed = 0
-    for name, fn in tests:
-        try:
-            fn()
-            print(f"PASS  {name}")
-        except _Skip as e:
-            print(f"SKIP  {name}: {e}")
-        except AssertionError as e:
-            failed += 1
-            print(f"FAIL  {name}: {e}")
-        except Exception as e:            # a crash is a failure, not a pass
-            failed += 1
-            print(f"ERROR {name}: {type(e).__name__}: {e}")
-    print(f"\n{len(tests) - failed} passed, {failed} failed")
-    sys.exit(1 if failed else 0)
+    sys.exit(run_tests(globals()))

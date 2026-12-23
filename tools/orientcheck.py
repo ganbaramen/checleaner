@@ -2,8 +2,8 @@
 """Score an orientation estimator against the library's own answers.
 
 `content_rotation()` picks the quarter turn that stands a multi-print frame
-upright, using a face model. Anything proposed to replace it -- because the
-phone app can't ship that model (see CLAUDE.md's next steps) -- has to be judged
+upright, using a face model. Anything proposed to replace it (this was written
+before the phone app could run that model; hosted, it now does) has to be judged
 against the same photos, and the bar is unusual: it is far more important never
 to turn a frame that was already right than to catch every frame that is wrong.
 So "mostly agrees" is not a pass, and the number that matters is *wrong*, not

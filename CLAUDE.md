@@ -25,6 +25,7 @@ checleaner/
   tools/focusmerge.py    merges several shots of one unmoved layout into one, keeping
                            whichever frame is in focus where — run by hand, before a run
   tools/webfocus.py      the same, for focusmerge.html — drives the page under Playwright
+  tests/_harness.py      the skip and standalone runner the four suites share
   tests/test_pipeline.py regression tests for checleaner.py
   tests/test_web.py      the same, for checleaner.html — drives the page under Playwright
   tests/test_focusmerge.py  regression tests for tools/focusmerge.py
@@ -235,7 +236,7 @@ Two things to know before concluding the app has hung: the page has three
 terminal states, not one (done, "couldn't measure white and black levels", and thrown), and
 it swallows JS exceptions while still showing a result — so a silent page error
 looks like a clean run. `webdetect.py` waits on all three and reports page
-errors loudly. There is still no *assertion* harness — see Next steps.
+errors loudly. It only reports; the assertions live in `tests/test_web.py`.
 
 ## Hosting
 

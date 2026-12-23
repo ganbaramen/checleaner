@@ -13,8 +13,9 @@ desk. For every photo it:
      mini proportions (54 x 86 mm) and rotates it upright,
   5. routes anything it isn't confident about into review/ with a reason.
 
-Photos showing several prints are balanced, levelled, and stood upright from
-their content (faces), but left uncropped.
+Photos showing several prints are balanced, levelled, stood upright from their
+content (faces), and cropped as one image around the whole group -- not split
+into separate prints.
 
 Usage:
     python3 checleaner.py PHOTOS/                 # -> PHOTOS/balanced, PHOTOS/review
@@ -302,8 +303,6 @@ class Detection:
     # The same blob with any bridged-on desk glare cut off, or None when there
     # was none to cut. detect_print only; see single_fit.
     sheen_free: "Detection | None" = None
-    ok: bool = False
-    reason: str = ""
 
 
 def _segment_prints(path: str, size: int = 1100):
@@ -529,15 +528,15 @@ def detect_print(path: str, size: int = 1100) -> Detection:
     """
     seg = _segment_prints(path, size)
     if seg is None:
-        return Detection(reason="unreadable")
+        return Detection()                            # unreadable
     big = seg["big"]
     if not big:
-        return Detection(n_blobs=0, reason="no print found")
+        return Detection()                            # no print found
 
     idx = max(big, key=lambda i: seg["stats"][i, cv2.CC_STAT_AREA])
     d = _blob_detection(seg["labels"], idx, seg["sc"])
     if d is None:
-        return Detection(n_blobs=len(big), reason="degenerate fit")
+        return Detection(n_blobs=len(big))            # degenerate fit
     # Prefer the blob's real corners when they look like one card seen at an
     # angle: minAreaRect circumscribes a keystoned card, reading too wide and
     # cropping it off-square. Only detect_print does this -- detect_all_prints

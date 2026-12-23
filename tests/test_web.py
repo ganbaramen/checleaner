@@ -47,7 +47,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from PIL import Image
 
 from checleaner import measure, to_srgb, ASPECT, build_parser
-from test_pipeline import (skip, _Skip, _photo, REAL_REORIENT, REAL_UPRIGHT,
+from _harness import skip, Skip, run_tests
+from test_pipeline import (_photo, REAL_REORIENT, REAL_UPRIGHT,
                            make_single, make_single_with_glare,
                            make_single_crushed_black,
                            make_single_with_welded_glare, make_card_on_pale_desk,
@@ -537,7 +538,7 @@ def _save_through_page(names):
                     timeout=30_000)
                 _SAVED[name] = (dst, page.text_content("#status"))
             browser.close()
-    except _Skip:
+    except Skip:
         raise
     except Exception as exc:                           # no browser downloaded, etc.
         skip(f"could not drive checleaner.html: {exc}")
@@ -616,30 +617,5 @@ def test_web_save_says_so_when_there_is_no_date_to_copy():
     assert "EXIF" in status, f"the save said nothing about the missing date: {status!r}"
 
 
-# ------------------------------------------------------------------ runner
-
-def main():
-    tests = [(n, f) for n, f in sorted(globals().items())
-             if n.startswith("test_") and callable(f)]
-    passed = failed = skipped = 0
-    for name, fn in tests:
-        try:
-            fn()
-        except _Skip as exc:
-            print(f"SKIP  {name}: {exc}")
-            skipped += 1
-        except AssertionError as exc:
-            print(f"FAIL  {name}: {exc}")
-            failed += 1
-        except Exception as exc:
-            print(f"ERROR {name}: {type(exc).__name__}: {exc}")
-            failed += 1
-        else:
-            print(f"PASS  {name}")
-            passed += 1
-    print(f"\n{passed} passed, {failed} failed, {skipped} skipped")
-    return 1 if failed else 0
-
-
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run_tests(globals()))

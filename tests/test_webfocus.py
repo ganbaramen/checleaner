@@ -42,8 +42,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from checleaner import to_linear
 from tools.focusmerge import sharpness
 import tools.webfocus as webfocus
-from test_focusmerge import (make_pair as _make_pair, _cards, _soften, _ramp,
+from test_focusmerge import (make_pair as _make_pair, _cards,
                              EXPOSURE, _real_cards)
+from _harness import skip, run_tests
 
 
 # How hard the fixture's defocus bites. The Python suite uses 2.2, a ~26x
@@ -59,25 +60,14 @@ def make_pair(**kw):
     return _make_pair(**kw)
 
 
-class _Skip(Exception):
-    pass
-
-
-def skip(msg):
-    if "pytest" in sys.modules:
-        import pytest
-        pytest.skip(msg)
-    raise _Skip(msg)
-
-
 def _need_playwright():
     if webfocus.sync_playwright is None:
         skip("Playwright not installed")
 
 
-def _merge(frames, names=None, keep=None):
+def _merge(frames, names=None):
     """Write the frames to a temp dir, run the real page on them, return
-    (row, reports, merged BGR or None)."""
+    (row, merged BGR or None)."""
     _need_playwright()
     names = names or [f"{i}_frame.jpg" for i in range(len(frames))]
     with tempfile.TemporaryDirectory() as tmp:
@@ -356,20 +346,4 @@ def test_real_pair_registers_as_well_as_sift_does():
 
 
 if __name__ == "__main__":
-    tests = [(n, f) for n, f in sorted(globals().items())
-             if n.startswith("test_") and callable(f)]
-    failed = 0
-    for name, fn in tests:
-        try:
-            fn()
-            print(f"PASS  {name}")
-        except _Skip as e:
-            print(f"SKIP  {name}: {e}")
-        except AssertionError as e:
-            failed += 1
-            print(f"FAIL  {name}: {e}")
-        except Exception as e:
-            failed += 1
-            print(f"ERROR {name}: {type(e).__name__}: {e}")
-    print(f"\n{len(tests) - failed} passed, {failed} failed")
-    sys.exit(1 if failed else 0)
+    sys.exit(run_tests(globals()))

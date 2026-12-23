@@ -276,7 +276,7 @@ sides within 3%, and filling ≥ 97% of its own bounding rectangle. Merged piles
 score 0.52–0.90 on those, so a pile can't be quietly promoted to a card. When
 no fit qualifies, the `minAreaRect` quad stands.
 
-Accept the fit only if: exactly one large blob, aspect ∈ [1.53, 1.65], fill
+Accept the fit only if: exactly one large blob, aspect ∈ [1.53, 1.64], fill
 ≥ 0.93, **and solidity ≥ 0.97**. Fill is measured on the convex hull, so a
 frame with an unfilled middle still scores ~1 — which is also the hole this
 leaves open: a tight grid of several cards packed with almost no gaps can

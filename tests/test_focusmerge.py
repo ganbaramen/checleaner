@@ -34,19 +34,7 @@ from checleaner import to_linear, to_srgb
 from tools.focusmerge import (align, merge, sharpness, blend_weights,
                               _tile_shifts, _moved_tiles, REFINE_TILES,
                               MIN_INLIERS, MOVE_TOL)
-
-
-class _Skip(Exception):
-    pass
-
-
-def skip(msg):
-    """Skip that works both standalone (caught by the runner below) and under
-    pytest (where it should register as a real skip, not a failure)."""
-    if "pytest" in sys.modules:
-        import pytest
-        pytest.skip(msg)
-    raise _Skip(msg)
+from _harness import skip, run_tests
 
 
 DESK = np.array([47, 66, 95], np.float32)       # BGR: focusmerge works in BGR throughout
@@ -566,20 +554,4 @@ def test_cli_rejects_an_extension_opencv_cannot_write_before_doing_the_work():
 
 
 if __name__ == "__main__":
-    tests = [(n, f) for n, f in sorted(globals().items())
-             if n.startswith("test_") and callable(f)]
-    failed = 0
-    for name, fn in tests:
-        try:
-            fn()
-            print(f"PASS  {name}")
-        except _Skip as e:
-            print(f"SKIP  {name}: {e}")
-        except AssertionError as e:
-            failed += 1
-            print(f"FAIL  {name}: {e}")
-        except Exception as e:            # a crash is a failure, not a pass
-            failed += 1
-            print(f"ERROR {name}: {type(e).__name__}: {e}")
-    print(f"\n{len(tests) - failed} passed, {failed} failed")
-    sys.exit(1 if failed else 0)
+    sys.exit(run_tests(globals()))
