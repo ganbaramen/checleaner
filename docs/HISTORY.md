@@ -2121,6 +2121,25 @@ What went wrong on the way, since each looked plausible until a real photo broke
 - **`LSD_REFINE_ADV`**: 55 s on one noisy synthetic frame. `STD` gives the same
   tilts on all eleven shots.
 
+## 2026-12-26 — Two more layouts through glaremerge
+
+`20261225_set1` and `_set2`, five shots each, tilts 0.2–19.9°. Both balanced. They broke
+three things the first three sets had not:
+
+- **A faint streak in a picture** (set1, top right): light falling off toward the top put
+  that print's border under the frame-wide paper white, its outline opened, and the
+  picture was blended as desk. Same cause: the real gap scored 0.40 as wood, because the
+  sample of wood had a picture in it.
+- **A smudge of glitter across a crack** (set2): the four clean shots were marked down
+  for not seeing into the crack, and the glaring one won. The first fix, closing every
+  thin dark line, forgave washed-out handwriting in `20261224_set1`; hence the ink test.
+- **Glitter over captions**: in all five sets. Share of border left sparkling where a
+  clean shot existed, before and after: 0.70 → 0.01, 0.51 → 0.12, 0.11 → 0.02,
+  0.19 → 0.00, 0.14 → 0.00 %. Caption detail against the sharpest *clean* shot is
+  0.94–0.98, unchanged within 0.01.
+
+The three earlier merges were redone with these rules the same day, and balanced again.
+
 ## Known unfixable, so nobody re-litigates them
 
 - **Blown white references.** Where the paper is already clipped in the original

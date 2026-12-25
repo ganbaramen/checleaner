@@ -190,6 +190,31 @@ def test_handwriting_comes_from_the_shot_that_has_it_sharp():
     assert r.min() > 0.75, f"captions keep {r.min():.0%} of the sharp shot's detail at worst"
 
 
+def test_glitter_over_handwriting_loses_to_a_clean_shot():
+    """The border's emboss sparkles between the strokes, where no paper is bare
+    enough for the glitter rule to look. The glittering shot is the sharp one."""
+    # paper at the brightness it is photographed at, so a sparkle has room above it
+    s = to_srgb(to_linear(_scene()) * 0.6).round().astype(np.uint8)
+    x, y = _card(1, 2)[0] - CARD_W // 2, 120 + GAP + CARD_H + GAP + int(CARD_H * 0.78)
+    w, h = CARD_W, int(CARD_H * 0.17)
+    for i in range(12, w - 14, 16):
+        cv2.line(s, (x + i, y + 6), (x + i + 8, y + h - 6), (200, 160, 40), 3, cv2.LINE_AA)
+    lit = to_linear(s).astype(np.float32)
+    gy, gx = np.mgrid[0:h, 0:w]
+    spark = 0.5 * ((gx % 9 < 3) & (gy % 9 < 3)).astype(np.float32)
+    lit[y:y + h, x:x + w] += cv2.GaussianBlur(spark, (0, 0), 0.7)[..., None]
+    lit = to_srgb(np.clip(lit, 0, 1)).round().astype(np.uint8)
+    soft = cv2.GaussianBlur(s, (0, 0), 1.2)
+    out, _, _ = gm.merge([lit, soft, _shoot(soft, _tilt(s.shape, 5, 0))], f35s=[F35] * 3)
+    lin, _, rep = gm.align(s, out, "", refine=False)
+    assert not rep.failed
+    got = to_srgb(np.clip(lin, 0, 1)).astype(np.float32)[y + 8:y + h - 8, x + 14:x + w - 14].mean(-1)
+    was = lit[y + 8:y + h - 8, x + 14:x + w - 14].astype(np.float32).mean(-1)
+    clean = s[y + 8:y + h - 8, x + 14:x + w - 14].astype(np.float32).mean(-1)
+    top = lambda a: np.percentile(a, 97) - np.percentile(clean, 97)
+    assert top(got) < 0.25 * top(was), f"{top(got):.1f} levels of sparkle left of {top(was):.1f}"
+
+
 def test_a_shot_is_trusted_less_beside_its_own_reflection():
     """The phone reflects next to the lamp, as a band darker than the clean shot
     but too faint to be glare, and the shot that has it is the sharper one."""
@@ -272,6 +297,33 @@ def test_excess_believes_two_that_agree_over_one_that_is_dark():
     for other in (streak, blown):
         E, base = gm._excess(*_stack(flat, blown, other), gm.GLARE_TOL)
         assert E[1, 100, 100] > 1 and E[2, 100, 100] > 1 > E[0, 100, 100]
+
+
+def test_a_crack_seen_from_one_side_does_not_make_the_other_shots_glare():
+    paper = np.full((300, 300), 0.6, np.float32)
+    into = paper.copy()
+    into[146:154] = 0.05
+    E, _ = gm._excess(*_stack(into, into, paper), gm.GLARE_TOL, np.zeros((300, 300), bool))
+    assert E[2].max() < 1, f"the shot that can't see in scored {E[2].max():.1f}"
+    # A pen stroke is as thin and dark, and there the bright shot has lost it
+    ink = np.zeros((300, 300), bool)
+    ink[140:160] = True
+    E, _ = gm._excess(*_stack(into, into, paper), gm.GLARE_TOL, ink)
+    assert E[2, 150].min() > 1, "a washed-out stroke was forgiven as a crack"
+
+
+def test_a_print_in_dim_light_keeps_its_outline():
+    """The 25 December shots fall off toward the top. One white for the whole frame
+    lost the border there, and the picture inside was blended as if it were wood."""
+    scene = np.full((900, 700), 0.04, np.float32)
+    for y in (60, 480):
+        scene[y:y + 360, 150:550] = 0.65
+        scene[y + 40:y + 280, 180:520] = 0.02
+    scene *= np.linspace(0.35, 1, 900, dtype=np.float32)[:, None]
+    pale = scene > gm.BARE * gm._paper_white(scene)
+    assert not pale[:, :130].any() and not pale[:, 570:].any(), "wood was taken for paper"
+    desk = gm._desk(pale, np.dstack([scene] * 3) * np.float32([0.5, 0.8, 1.7]))
+    assert not desk[110:330, 200:500].any(), "the picture in the dim corner was taken for desk"
 
 
 def test_the_rim_of_a_dark_patch_does_not_turn_the_clean_shots_into_glare():

@@ -76,6 +76,7 @@ GLARE_FLOOR = 0.015         # linear light
 GLARE_TOL = 0.12
 GLARE_TOL_ROUGH = 0.25      # first pass, before the lighting has been evened out
 BLOWN = 0.9                 # two shots this bright agree only because both clipped
+CRACK = 21                  # px across; a dark line thinner than this is not a clean view
 AGREE_MIN = 25              # px across; agreement narrower than this is coincidence
 AGREE_RIM = 61              # px across; how far round a dark patch it loses its vote
 REGION = 10.0               # blur that swallows defocus
@@ -95,10 +96,11 @@ DESK_COST = 3.0
 DESK_MIN_PRINT = 0.004      # share of the frame; smaller pale things are on the desk
 DESK_CLEAR = 41             # px
 DESK_SIGMA = 2.0
+DESK_SLACK = 0.1            # log units; the wood's hue is steadier than its measurement
 DESK_TRIMS = 7
-DESK_ALIKE = 0.7            # share of a gap that is wood-coloured; set1's is 1.00 and
-                            # the most any picture in the three real sets has is 0.34
-DESK_GAP_MIN = 2000         # px; slivers of a picture can match by chance
+DESK_ALIKE = 0.7            # share of a gap that is wood-coloured; the two real gaps
+                            # have 0.99+, and no picture this size in five sets passes 0.43
+DESK_GAP_MIN = 5000         # px; slivers of a picture can match by chance
 LIGHT_ORDER = 3             # polynomial surface for a shot's lighting
 LIGHT_SCATTER = 0.08        # log units; further off the surface than this fades out
 
@@ -110,11 +112,16 @@ FOCUS_CAP = 8.0
 # Bare paper, where detail means glitter (see merge()).
 BARE = 0.55                 # x the paper white
 GLITTER_SIGMA = 8.0
+WHITE_REACH = 200.0         # px to look for paper; past a picture's half-width
+WHITE_MIN = 0.4             # x the brightest paper; wood on its own has none to go by
 INK_CHROMA = 0.3            # linear (max - min) / max, relative to the paper
 INK_MARGIN = 15             # px kept clear of it; strokes are detail worth having
 GLITTER_FLOOR = 0.03        # clean paper measures 0.003-0.03, sharp or soft; glitter 0.1-1.7
 GLITTER_COST = 6.0
-GLITTER_CAP = 12.0
+GLITTER_CAP = 12.0          # on glitter and sparkle together
+SPARKLE_FROM = 1.08         # x the paper round it
+SPARKLE_LEVEL = 20.0
+SPARKLE_COST = 80.0
 
 
 @dataclass
@@ -244,7 +251,7 @@ def _apply_level(img, H):
 
 # ------------------------------------------------------------------- the merge
 
-def _excess(Y, V, tol):
+def _excess(Y, V, tol, ink=None):
     """How far each shot sits from the clean view of each spot, in units of the
     tolerance: past 1 it is a reflection. Also returns that clean view.
 
@@ -291,13 +298,30 @@ def _excess(Y, V, tol):
         return np.where(np.isfinite(m), m, 0).astype(np.float32)
 
     lo = np.stack([_blur(y, 2) for y in Y])
-    # Grown a few px first: half a pixel off at a card edge and one shot reads dark
-    base = darkest(np.stack([cv2.dilate(y, _disc(7)) for y in lo]))
+    # Grown a few px first: half a pixel off at a card edge and one shot reads dark.
+    # Closed first of all, because the crack between two prints is wider or narrower
+    # from each side: whichever shot saw into it made the rest look lit, and the one
+    # that really was, with its crack filled in by glare, won the spot. Not where
+    # there is `ink`, which is as thin and dark, and which glare does wash out.
+    shut = lo if ink is None else [
+        np.where(ink, y, cv2.morphologyEx(y, cv2.MORPH_CLOSE, _disc(CRACK))) for y in lo]
+    base = darkest(np.stack([cv2.dilate(y, _disc(7)) for y in shut]))
     near = np.maximum(lo - base, 0) / (GLARE_FLOOR + tol * base)
     base_wide = darkest(wide)
     far = np.maximum(np.where(V, wide, 0) - base_wide, 0) / (GLARE_FLOOR + tol * base_wide)
     bright = np.where(near > STRONG, near, np.minimum(near, far))
     return np.maximum(bright, dark) * V, base
+
+
+def _paper_white(typical):
+    """What white paper measures around each spot. One figure for the whole frame
+    isn't enough: where the light falls off, a print's border dropped below it, and
+    with its outline broken the picture inside passed for open desk."""
+    top = float(np.percentile(typical, 97))
+    s = cv2.resize(typical, None, fx=0.125, fy=0.125, interpolation=cv2.INTER_AREA)
+    s = _blur(cv2.dilate(s, _disc(int(WHITE_REACH / 4) | 1)), WHITE_REACH / 16)
+    s = cv2.resize(s, typical.shape[1::-1], interpolation=cv2.INTER_LINEAR)
+    return np.clip(s, WHITE_MIN * top, top)
 
 
 def _halo(E):
@@ -336,8 +360,10 @@ def _desk(pale, colour):
     keep = np.ones(len(wood), bool)
     for _ in range(DESK_TRIMS):
         mid = np.median(wood[keep], 0)
-        inv = np.linalg.inv(np.cov((wood[keep] - mid).T) + 1e-3 * np.eye(3))
-        keep = np.einsum("ni,ij,nj->n", wood - mid, inv, wood - mid) < 9
+        spread = np.cov((wood[keep] - mid).T) + 1e-3 * np.eye(3)
+        keep = np.einsum("ni,ij,nj->n", wood - mid, np.linalg.inv(spread), wood - mid) < 9
+    # allowed only now: any slack while trimming lets the floor stay in the sample
+    inv = np.linalg.inv(spread + DESK_SLACK ** 2 * np.eye(3))
     like = np.einsum("...i,ij,...j", c - mid, inv, c - mid) < DESK_SIGMA ** 2
     hole = prints & (1 - shut)
     core = cv2.erode(hole, _disc(DESK_CLEAR)) > 0
@@ -535,7 +561,21 @@ def merge(shots: list, names: list = None, f35s: list = None, ref: int = None,
     for i in range(1, n):
         light[i] = _lighting(Y[0], Y[i], V[0] & V[i])
         Y[i] *= light[i]
-    E, base = _excess(Y, V, GLARE_TOL)
+
+    # Pen strokes are thin enough to blur into the paper in what follows, and then
+    # the sharp shot's handwriting is what gets punished. Ink has a colour (or is
+    # black) in whichever shot shows it best; glitter is as white as paper.
+    ink, coloured = np.zeros((h, w), bool), np.zeros((h, w), bool)
+    for lin, y, v in zip(lins, Y, V):
+        c = _blur(small(lin), 1)
+        lit = v & (y > 0.8 * np.percentile(y[v], 97)) if v.any() else v
+        if lit.any():
+            c = c / np.maximum(np.median(c[lit], 0), 1e-4)
+        top = c.max(-1)
+        tint = top - c.min(-1) > INK_CHROMA * top
+        ink |= v & (tint | (top < 0.4))
+        coloured |= v & tint & (top >= 0.4)
+    E, base = _excess(Y, V, GLARE_TOL, cv2.dilate(coloured.astype(np.uint8), _disc(5)) > 0)
 
     # --- did anything move? Asked last, because before the flow parallax looks
     # exactly like a nudged print. Glare can't be masked out here: a print that
@@ -563,23 +603,24 @@ def merge(shots: list, names: list = None, f35s: list = None, ref: int = None,
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)     # spots no shot covers
         typical = np.nan_to_num(np.nanmedian(np.where(V, Y, np.nan), 0)).astype(np.float32)
-    white = np.percentile(typical, 97)
+    white = _paper_white(typical)
     pale = (_blur(typical, 2) > BARE * white) & (base > BARE / 2 * white)
-    # Pen strokes are thin enough to blur into the paper in all of the above, and
-    # then the sharp shot's handwriting is what gets punished. Ink has a colour
-    # (or is black) in whichever shot shows it best; glitter is as white as paper.
-    ink = np.zeros((h, w), bool)
-    for lin, v in zip(lins, V):
-        c = _blur(small(lin), 1)
-        if (pale & v).any():
-            c = c / np.maximum(np.median(c[pale & v], 0), 1e-4)
-        top = c.max(-1)
-        ink |= v & ((top - c.min(-1) > INK_CHROMA * top) | (top < 0.4))
     paper = cv2.erode((pale & ~ink).astype(np.float32), _disc(INK_MARGIN))
     bare = _blur(paper, GLITTER_SIGMA)
     # The border with its handwriting filled back in: captions want the sharp shot
     border = np.maximum(bare, _blur(cv2.morphologyEx(
         pale.astype(np.float32), cv2.MORPH_CLOSE, _disc(INK_MARGIN)), 3))
+    # Handwriting is left out of `paper`, so glitter over a caption went uncounted.
+    # But a sparkle is brighter than the paper round it and ink never is.
+    written = cv2.morphologyEx(pale.astype(np.uint8), cv2.MORPH_CLOSE, _disc(INK_MARGIN))
+    written = cv2.erode(written, _disc(9)).astype(np.float32)
+    blank = (pale & ~ink).astype(np.float32)
+    sparkle = []
+    for y in Y:
+        level = _blur(y * blank, SPARKLE_LEVEL) / (_blur(blank, SPARKLE_LEVEL) + 1e-3)
+        over = np.maximum(y / np.maximum(level, 0.05) - SPARKLE_FROM, 0) * written
+        sparkle.append(_blur(over, GLITTER_SIGMA) / (_blur(written, GLITTER_SIGMA) + 1e-2))
+    sparkle = np.stack(sparkle) * written
     focus, glitter = [], []
     for lin, c in zip(lins, clean):
         # at full size -- defocus does not survive the shrink -- and over clean
@@ -595,7 +636,7 @@ def merge(shots: list, names: list = None, f35s: list = None, ref: int = None,
     glitter -= np.where(V.any(0), np.where(V, glitter, np.inf).min(0), 0)
     glitter[~V] = 0
     score = (np.maximum(FOCUS_WEIGHT * (focus - focus.max(0)), -FOCUS_CAP)
-             - np.minimum(GLITTER_COST * bare * glitter, GLITTER_CAP)
+             - np.minimum(GLITTER_COST * bare * glitter + SPARKLE_COST * sparkle, GLITTER_CAP)
              - HALO_COST * (1 - border) * np.stack([_halo(e) for e in E])
              - GLARE_COST * glare)
     score[~V] = -1e6

@@ -1212,9 +1212,17 @@ reflection-free, so outside the prints (`_desk`) the shots are blended over
 
 Wood with prints on every side has a picture's outline, so there the colour decides:
 an enclosed gap is desk if `DESK_ALIKE` = 0.7 of it is within `DESK_SIGMA` = 2 spreads
-of the open desk's colour. Set1's gap scores 1.00; the highest picture in the three
-real sets scores 0.34. That margin depends on trimming the sample of wood first
-(`DESK_TRIMS`): with the floor past the desk's edge left in, a black shirt scored 0.94.
+of the open desk's colour. The two real gaps score 0.99+; the highest picture of that
+size in five real sets scores 0.43. That margin depends on trimming the sample of wood
+first (`DESK_TRIMS`): with the floor past the desk's edge left in, a black shirt scored
+0.94. It also depends on every print's outline being whole, so paper is judged against
+the paper near it (`_paper_white`), not one white for a frame whose light falls off.
+
+Two rules cover what borders do that pictures don't. A dark line thinner than `CRACK`
+is not a clean view, unless it is coloured like ink: the crack between two prints is
+wider from one side, and made the shots that couldn't see into it look lit. And
+`sparkle` counts light *above* the paper's own level, which works through handwriting,
+where the glitter rule has no bare paper to look at.
 
 What it cannot vouch for, it says: glare present in every shot, area only one shot
 covers, and prints that still don't line up after step 3. What it can't see is a faint
