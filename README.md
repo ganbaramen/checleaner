@@ -33,6 +33,8 @@ checleaner/
   focusmerge.html        the merge tool as a phone page, published alongside it
   tools/focusmerge.py    merge several shots of one unmoved layout, keeping the
                            sharp parts of each — run by hand, before a run
+  tools/glaremerge.py    merge several shots from different angles into one that is
+                           straight-on with no reflections
   docs/PIPELINE.md       the algorithm, why each step is the way it is
   docs/HISTORY.md        every batch processed, with before/after measurements
   chekis/                source photos, gitignored — never committed
@@ -53,6 +55,10 @@ When a layout was photographed more than once and different prints are soft in
 each, `tools/focusmerge.py a.jpg b.jpg -o merged.jpg` combines them into one
 frame that is in focus everywhere; feed that to checleaner as an ordinary photo.
 `focusmerge.html` is the same tool as a phone page, published beside the app.
+
+When the trouble is reflections, take three or four shots from different angles and
+use `tools/glaremerge.py *.jpg -o merged.jpg`. It keeps the clean view of each spot
+and straightens the perspective.
 
 See `docs/PIPELINE.md` for the algorithm and `docs/HISTORY.md` for every
 batch processed so far, with the measurements each one came out at.

@@ -1,4 +1,4 @@
-"""What the four suites share: a skip that works with or without pytest, and the
+"""What the suites share: a skip that works with or without pytest, and the
 standalone runner behind `python3 tests/test_<name>.py`.
 
 One copy, because there were four and they had drifted: three of them counted a

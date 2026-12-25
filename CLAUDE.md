@@ -24,11 +24,14 @@ checleaner/
   tools/orientcheck.py   scores an orientation estimator against report.csv's own answers
   tools/focusmerge.py    merges several shots of one unmoved layout into one, keeping
                            whichever frame is in focus where — run by hand, before a run
+  tools/glaremerge.py    merges several shots from different angles into one that is
+                           straight-on with no reflections — same idea, by hand
   tools/webfocus.py      the same, for focusmerge.html — drives the page under Playwright
-  tests/_harness.py      the skip and standalone runner the four suites share
+  tests/_harness.py      the skip and standalone runner the suites share
   tests/test_pipeline.py regression tests for checleaner.py
   tests/test_web.py      the same, for checleaner.html — drives the page under Playwright
   tests/test_focusmerge.py  regression tests for tools/focusmerge.py
+  tests/test_glaremerge.py  regression tests for tools/glaremerge.py
   tests/test_webfocus.py    the same, for focusmerge.html — drives the page under Playwright
   web/                   PWA assets (manifest, service worker, icons) for the hosted app
   web/face_detection_yunet_2023mar.onnx  the face model, MIT, identical to checleaner.py's
@@ -150,7 +153,16 @@ python3 tools/focusmerge.py <shot*>.jpg --check        # align and report, write
 - Tests that want the originals go through `_merged_source()` in
   `tests/test_focusmerge.py`, which looks in `raw/` first.
 
-`focusmerge.html` is the same job on the phone:
+**For reflections rather than focus, use `tools/glaremerge.py`** — same CLI, same
+adoption steps, shots from *different angles* in any order and any way up. It also
+straightens the perspective. `docs/PIPELINE.md` § Removing reflections.
+
+- **Never let sharpness pick between shots that glare.** Lit gloss is the sharpest
+  thing in the frame. The order is reflection, glitter, focus, and the caps in the
+  constants enforce it.
+- It shares focusmerge's `align()`; run both suites after touching that.
+
+`focusmerge.html` is the same job as focusmerge on the phone:
 
 - **It is a separate page on purpose; do not fold it into `checleaner.html`.** The
   app works on a 1100 px copy, and defocus does not survive that.

@@ -1124,6 +1124,103 @@ because they are the largest thing on the page.
 
 ---
 
+## Removing reflections (`tools/glaremerge.py`, *not* the pipeline)
+
+Prints are glossy, so a shot from straight above usually carries a streak of lamp,
+and one from the side that avoids it has the desk leaning away. But a reflection
+belongs to the camera position rather than the print: move the phone and it lands
+somewhere else. Three or four shots from different places hold a clean view of
+every spot between them.
+
+```bash
+python3 tools/glaremerge.py <shot*>.jpg -o merged.jpg
+python3 tools/glaremerge.py <shot*>.jpg --check        # report, write nothing
+```
+
+A side tool for the same reasons as focusmerge, used and adopted the same way. It
+borrows focusmerge's `align()` and none of its blend, because they want opposite
+things: lit-up gloss is the sharpest thing in the frame, so a sharpness pick
+*chooses* the glare. Shots may be at any angle and any way up. If nothing glares
+and the point is focus, use focusmerge.
+
+**1. Straighten.** Card borders are found as line segments with paper on one side
+(which drops the wood grain: plentiful, dead straight, and not parallel to the
+cards) and a camera *rotation* is fitted that makes them horizontal or vertical.
+Mapping two vanishing points to infinity does nearly the same, but leaves the ratio
+of height to width free; a rotation keeps a print 54 × 86. It needs the focal
+length, which EXIF has. Without it 24 mm is assumed and the tool says so. On the
+eleven real shots 74–88 % of segments end up within a degree of square.
+
+**2. Reference.** The shot nearest straight-on, so the least is resampled. Shots
+within `REF_TIE` = 1.5° are equally good and the first given wins, which also picks
+which way is up.
+
+**3. Parallax.** Overlapping prints sit at different heights, so off-axis they slide
+against each other by up to ~7 px. That is neither a homography nor a smooth field,
+and focusmerge's movement check reads it as nudged prints. Dense optical flow takes
+the median residual from as much as 1.6 px to about 0.3. It is measured on
+glare-free pixels only and *carried in* under a reflection from ever wider
+surroundings; letting it fall to zero there put waves in the straight edges of
+pictures. The flow is also wrong for some way *around* a blown streak, so
+`FLOW_MARGIN` = 33 px of its surroundings are distrusted too — blown only, since the
+same margin round every faint veil left a dark picture's edge no evidence and it bulged (on a drawn 3 px shift, the worst error
+under the streak went from 3.8 px at a 9 px margin to 1.6).
+
+**4. Lighting.** One stiff cubic surface per shot, fitted so outliers don't count.
+Falloff and the phone's own shadow span the desk; sheen spans a print. An 80 px
+local match evened out a whole print's sheen as if it were lighting, and hid it from
+the next step.
+
+Whether a print *moved* is asked after this, and cannot be asked of glare-free
+pixels only: a moved print differs from itself as much as a streak does, and would be
+masked out along with it. Instead the shifted tiles must touch. A nudged print takes
+a patch of them (14 in the test); streaks upset 3 at most on the real shots.
+
+**5. What is a reflection.** The *darkest* shot of a spot is the clean one, and
+anything more than `GLARE_FLOOR` + `GLARE_TOL` × that away is reflection. Not the
+median: with three shots, two glaring on one spot is ordinary. The exception is when
+the next two up agree with each other, and then the dark one is the odd one out —
+the phone's own reflection blocking the room, or embossed border that is dimmer
+between its sparkles. Agreement has to be `AGREE_MIN` px across, since two streaks
+that cross in brightness match along a line. The outvoted shot is kept out of the baseline
+to `AGREE_RIM` around the patch as well, or at the rim, where it is only just dark
+enough to pass, it makes the clean shots look like glare. The vote and any faint excess are judged
+on a blur wider than defocus (`REGION`): up close a sharp shot differs from soft ones
+just as if it were at fault, and three soft shots outvoted the sharp one's
+handwriting stroke by stroke.
+
+**6. Choose.** In strict order: least reflection, then least glitter, then best
+focus. *Glitter* is the focus rule run backwards on bare paper: a border lit at a low
+angle sparkles without getting much brighter, so step 5 passes it, and clean paper
+has no detail to show. Clean paper measures 0.003–0.03 and glitter 0.1–1.7, hence
+`GLITTER_FLOOR` = 0.03; set lower, it starts preferring the *blurrier* shot around
+handwriting. Ink is masked out by colour for the same reason: in a blurred shot thin
+strokes melt into the paper, and then the sharp shot looks like the glittering one.
+Inside the pictures a shot is instead trusted less near its *own* large reflections
+(`HALO_*`): the phone and hand reflect beside the lamp as bands too faint for step 5,
+and where the merge switched shots partway across one, its outline showed on a plain
+backdrop. Not on the border, where it cost captions their sharpest shot.
+The order is enforced by the caps (`GLARE_COST × GLARE_CAP` >
+`FOCUS_CAP` + the larger of `GLITTER_CAP` and `HALO_COST`), because a blown streak is perfectly smooth and the
+glitter rule votes for it.
+
+**The desk is the exception to all of step 6.** Wood has a broad sheen that differs
+between shots, and picking a winner spot by spot outlined every patch of it, so the
+desk looked wet in blotches that no shot has. It needs to look even, not to be
+reflection-free, so outside the prints (`_desk`) the shots are blended over
+`DESK_SMOOTH` = 80 px (`_even_weights`) and each fades out before its own edge.
+
+What it cannot vouch for, it says: glare present in every shot, area only one shot
+covers, and prints that still don't line up after step 3. What it can't see is a faint
+*veil* that all but one shot share. Where that one is usable its true colour comes
+through, and where its own streak is in the way the veiled ones fill in, so a dark
+backdrop can change shade partway across. More angles are the cure.
+
+Everything is decided on 2000 px copies and applied at full size. Four 12 MP shots
+take about 35 s and 7 GB at peak.
+
+---
+
 ## Verifying a change
 
 Measure, don't eyeball. This reproduces the numbers quoted in `docs/HISTORY.md`:

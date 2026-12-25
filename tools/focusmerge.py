@@ -50,6 +50,7 @@ RANSAC_PX = 3.0
 # Below this many inliers the homography is a guess, not a measurement. The real
 # pair reaches 1996; a genuinely different layout should not come close.
 MIN_INLIERS = 60
+MAX_ZOOM = 3.0              # how much closer one shot may be than the other
 
 # The homography is the right model for prints on a flat desk, and still leaves
 # a smooth ~1.4 px residual the projective form cannot absorb (lens distortion,
@@ -252,14 +253,39 @@ def refine_field(ref_gray: np.ndarray, gray: np.ndarray, tiles: int = REFINE_TIL
     return (gx + fx, gy + fy), float(np.hypot(field[..., 0], field[..., 1]).max()), regions
 
 
+def _plausible(H: np.ndarray, shape, ref_shape) -> bool:
+    """Whether a homography could be two photographs of one desk: the frame stays
+    in one piece, isn't mirrored, and keeps its size to within `MAX_ZOOM`.
+
+    An inlier count can't tell. Matches crowded onto one repeating feature agree
+    with each other perfectly -- 320 of them once, at 0.06 px -- on a view that
+    smears the frame into streaks.
+    """
+    h, w = shape[:2]
+    c = np.array([[0, 0, 1], [w, 0, 1], [w, h, 1], [0, h, 1]], float) @ H.T
+    if not (c[:, 2] * np.sign(H[2, 2]) > 1e-6).all():
+        return False
+    q = c[:, :2] / c[:, 2:]
+    side, after = np.roll(q, -1, 0) - q, np.roll(q, -2, 0) - np.roll(q, -1, 0)
+    if not (side[:, 0] * after[:, 1] - side[:, 1] * after[:, 0] > 0).all():
+        return False
+    zoom = np.sqrt(cv2.contourArea(q.astype(np.float32)) / (ref_shape[0] * ref_shape[1]))
+    return 1 / MAX_ZOOM < zoom < MAX_ZOOM
+
+
 def align(ref_bgr: np.ndarray, img_bgr: np.ndarray, name: str = "",
-          refine: bool = True):
+          refine: bool = True, ref_valid: np.ndarray = None):
     """Put one frame into the reference's pixel grid, in linear light.
 
     Returns (linear BGR, valid mask, FrameReport). `linear` is gain-matched to
     the reference per channel so the join can't show as a tone step; the match is
     done in linear light like every other colour operation here, and over the
     overlap only, excluding crushed and clipped pixels which carry no ratio.
+
+    `ref_valid` marks the part of the reference that is photograph. It matters
+    only when the reference has itself been warped (glaremerge straightens it
+    first): correlating a frame against the blank corners that opens up gives an
+    arbitrary shift, the same trap `_tile_shifts` avoids on the other side.
     """
     rep = FrameReport(name=name)
     h, w = ref_bgr.shape[:2]
@@ -271,17 +297,24 @@ def align(ref_bgr: np.ndarray, img_bgr: np.ndarray, name: str = "",
                       f"(need {MIN_INLIERS}) -- is this the same layout?")
         return None, None, rep
 
+    if not _plausible(H, img_bgr.shape, ref_bgr.shape):
+        rep.failed = (f"{inliers} matches agree on a view no camera could have had "
+                      f"-- too blurred, or not the same layout?")
+        return None, None, rep
+
     warped = cv2.warpPerspective(img_bgr, H, (w, h), flags=cv2.INTER_LANCZOS4)
     valid = cv2.warpPerspective(np.ones(img_bgr.shape[:2], np.uint8), H, (w, h)) > 0
+    both = valid if ref_valid is None else valid & ref_valid
     field, rep.residual, rep.moved = refine_field(
         ref_gray.astype(np.float32),
-        cv2.cvtColor(warped, cv2.COLOR_BGR2GRAY).astype(np.float32), valid=valid)
+        cv2.cvtColor(warped, cv2.COLOR_BGR2GRAY).astype(np.float32), valid=both)
     # The movement check is measured either way: --no-refine turns off the
     # correction, not the warning.
     if refine and field is not None:
         warped = cv2.remap(warped, field[0], field[1], cv2.INTER_LANCZOS4)
         valid = cv2.remap(valid.astype(np.uint8), field[0], field[1],
                           cv2.INTER_NEAREST) > 0
+        both = valid if ref_valid is None else valid & ref_valid
     elif not refine:
         rep.residual = 0.0
 
@@ -294,7 +327,7 @@ def align(ref_bgr: np.ndarray, img_bgr: np.ndarray, name: str = "",
     # fixture whose middle 36% is deliberately blown. Kept because it is correct
     # and free, not because it is currently doing work.
     warped_gray = cv2.cvtColor(warped, cv2.COLOR_BGR2GRAY)
-    usable = (valid & (ref_gray > 8) & (ref_gray < 248)
+    usable = (both & (ref_gray > 8) & (ref_gray < 248)
               & (warped_gray > 8) & (warped_gray < 248))
     # Fit the ratio on low-passed copies. Straight least squares on the pixels
     # is biased by exactly the thing this tool exists for: where the reference is

@@ -1,0 +1,717 @@
+#!/usr/bin/env python3
+"""Merge several shots of the *same, unmoved* layout into one that is straight-on
+and free of reflections.
+
+Prints are glossy and the lamp is somewhere, so a shot taken from directly above
+usually has a streak of light across a print, and one taken from the side to
+avoid it has the desk leaning away. But a reflection belongs to the camera
+position, not to the print: move the phone and it lands somewhere else. So a few
+shots from different places hold, between them, a clean view of every spot.
+
+    python3 tools/glaremerge.py <shot*>.jpg -o merged.jpg
+    python3 tools/glaremerge.py <shot*>.jpg --check                # report only
+
+A side tool like focusmerge, for the same reasons and used the same way: it has
+to be told the files are one arrangement, and it runs *before* checleaner, whose
+colour pass then treats the result as an ordinary photo. It shares focusmerge's
+alignment and none of its blend, because they want opposite things from a
+reflection: lit-up gloss is the sharpest thing in the frame, so picking the
+sharper shot picks the glare.
+
+Shots can be at any angle and any way up. The one nearest to straight-on becomes
+the reference (`--ref` overrides), gets its remaining tilt taken out, and gives
+the output its framing and EXIF. docs/PIPELINE.md § Removing reflections has the
+method and where the constants came from.
+"""
+import os
+import sys
+import argparse
+import warnings
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+from scipy.optimize import minimize
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from checleaner import to_linear, to_srgb, _copy_exif
+from tools.focusmerge import align, _tile_shifts, WRITABLE, FrameReport
+
+
+# ------------------------------------------------------------------ constants
+
+# Every decision (flow, lighting, glare, weights) is made on copies this long and
+# applied to the full-size frames. All of them are regional, and holding every
+# frame's working maps at 12 MP swaps a laptop to a crawl. Pixel sizes below are
+# at this scale.
+ANALYSIS = 2000
+
+# Straightening.
+DEFAULT_F35 = 24.0          # no EXIF focal length: a phone's main lens
+PAPER_EDGE = 0.7            # a line counts if one side is at least this bright...
+PAPER_STEP = 0.25           # ...and the other this much darker (x the paper white).
+                            # Leaves card borders; drops wood grain, which is
+                            # plentiful, dead straight, and not parallel to cards
+MIN_LINES = 12
+MIN_LEVEL = 0.6             # share of lines that must end up square to the frame.
+                            # Real shots reach 0.74-0.88
+REF_TIE = 1.5               # degrees; shots this close in tilt are equally good, so
+                            # the first one given wins and picks which way is up
+
+# Parallax. Overlapping prints sit at different heights, so off-axis they shift
+# against each other by a few px that no homography or smooth field can hold.
+FLOW_MAX = 8.0
+FLOW_MARGIN = 33            # px; the flow is wrong for some way *around* a blown streak
+FLOW_SMOOTH = 12.0
+# Leftover per-tile shift after that, on glare-free tiles, before calling it a
+# print that moved.
+MOVE_TOL = 4.0
+MOVE_TILES = 5              # touching tiles, of a 20 x 20 grid
+
+# Glare. A reflection adds light, so the darkest shot of a spot is normally the
+# clean one, and anything off it by more than FLOOR + TOL x is reflection. See
+# _excess for when it isn't.
+GLARE_FLOOR = 0.015         # linear light
+GLARE_TOL = 0.12
+GLARE_TOL_ROUGH = 0.25      # first pass, before the lighting has been evened out
+BLOWN = 0.9                 # two shots this bright agree only because both clipped
+AGREE_MIN = 25              # px across; agreement narrower than this is coincidence
+AGREE_RIM = 61              # px across; how far round a dark patch it loses its vote
+REGION = 10.0               # blur that swallows defocus
+STRONG = 2.5                # x tolerance; more than sharp-against-soft can explain
+GLARE_GROW = 25             # a streak's soft fringe goes with it
+GLARE_COST = 6.0
+GLARE_CAP = 4.0             # COST x CAP must stay above FOCUS_CAP + GLITTER_CAP: a
+                            # blown streak is perfectly smooth, so on anything pale
+                            # the glitter rule votes *for* it and has to lose
+HALO_FROM = 1.5             # x tolerance, over a patch at least...
+HALO_MIN = 21               # ...this many px across
+HALO_REACH = 120.0          # px
+HALO_COST = 8.0             # off the border only, where GLITTER_COST doesn't apply, so the
+                            # two never add up past the glare cap
+DESK_SMOOTH = 80.0          # px
+DESK_COST = 3.0
+DESK_MIN_PRINT = 0.004      # share of the frame; smaller pale things are on the desk
+LIGHT_ORDER = 3             # polynomial surface for a shot's lighting
+LIGHT_SCATTER = 0.08        # log units; further off the surface than this fades out
+
+# Focus is the tie-break between clean shots, never a reason to accept glare.
+FOCUS_WEIGHT = 4.0
+FOCUS_SIGMA = 30.0
+FOCUS_CAP = 8.0
+
+# Bare paper, where detail means glitter (see merge()).
+BARE = 0.55                 # x the paper white
+GLITTER_SIGMA = 8.0
+INK_CHROMA = 0.3            # linear (max - min) / max, relative to the paper
+INK_MARGIN = 15             # px kept clear of it; strokes are detail worth having
+GLITTER_FLOOR = 0.03        # clean paper measures 0.003-0.03, sharp or soft; glitter 0.1-1.7
+GLITTER_COST = 6.0
+GLITTER_CAP = 12.0
+
+
+@dataclass
+class ShotReport:
+    """What happened to one shot. Printed per file, and asserted on."""
+    name: str
+    tilt: float = 0.0            # degrees off straight-on
+    level: float = 0.0           # share of card edges the fit squares up
+    straightened: bool = False   # False: too few edges to trust, left as shot
+    reference: bool = False
+    align: FrameReport = None
+    glare: float = 0.0           # share of this shot lost to reflections
+    share: float = 0.0           # share of the output that came from it
+    moved: int = 0               # tiles that still don't line up
+    failed: str = ""
+
+
+def _blur(x, sigma):
+    return cv2.GaussianBlur(x, (0, 0), sigma)
+
+
+def _disc(k):
+    return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+
+
+def _luma(lin):
+    return cv2.cvtColor(lin, cv2.COLOR_BGR2GRAY)
+
+
+# --------------------------------------------------------------- straightening
+
+def focal_35mm(path: str):
+    """The 35 mm-equivalent focal length from EXIF, or None. Zoom is already in
+    it, so it stays right for a shot taken at 2x."""
+    try:
+        import piexif
+        return float(piexif.load(path)["Exif"][piexif.ExifIFD.FocalLengthIn35mmFilm]) or None
+    except Exception:
+        return None                       # missing or malformed EXIF is ordinary
+
+
+def _card_lines(img: np.ndarray):
+    """Straight segments with paper on one side: (N x 4 endpoints, lengths)."""
+    k = min(1.0, ANALYSIS / max(img.shape[:2]))
+    g = cv2.cvtColor(cv2.resize(img, None, fx=k, fy=k, interpolation=cv2.INTER_AREA),
+                     cv2.COLOR_BGR2GRAY)
+    # Not LSD_REFINE_ADV: same lines, but it can take a minute over a noisy frame
+    found = cv2.createLineSegmentDetector(cv2.LSD_REFINE_STD).detect(g)[0]
+    if found is None:
+        return np.zeros((0, 4)), np.zeros(0)
+    L = found.reshape(-1, 4).astype(float)
+    d = L[:, 2:] - L[:, :2]
+    ln = np.hypot(d[:, 0], d[:, 1])
+    L, d, ln = L[ln > 60], d[ln > 60], ln[ln > 60]
+    if not len(L):
+        return L, ln
+    n = np.c_[-d[:, 1], d[:, 0]] / ln[:, None]
+    soft = _blur(g.astype(np.float32), 1.5)
+
+    def side(offset):
+        p = (L[None, :, :2] + np.linspace(.1, .9, 9)[:, None, None] * d
+             + offset * n).astype(np.float32)
+        return np.median(cv2.remap(soft, p[..., 0], p[..., 1], cv2.INTER_LINEAR), 0)
+
+    a, b, paper = side(5), side(-5), np.percentile(g, 95)
+    ok = (np.maximum(a, b) > PAPER_EDGE * paper) & (np.abs(a - b) > PAPER_STEP * paper)
+    return L[ok] / k, ln[ok]
+
+
+def straighten(img: np.ndarray, f35: float = None):
+    """The homography that undoes the camera's tilt, as (H, tilt degrees, level).
+
+    Fits a camera *rotation* -- three angles -- so that card edges come out
+    horizontal or vertical. Fitting vanishing points and mapping them to infinity
+    does the same job with a leftover: nothing then fixes the ratio of height to
+    width. A rotation has no such freedom, which keeps prints 54 x 86, at the
+    price of needing the focal length. `level` is the length-weighted share of
+    edges the fit squares to within a degree; H is None when that is too low, or
+    the edges too few, to believe.
+    """
+    h, w = img.shape[:2]
+    f = (f35 or DEFAULT_F35) * np.hypot(h, w) / 43.27      # 43.27 mm: 35 mm film diagonal
+    K = np.array([[f, 0, w / 2], [0, f, h / 2], [0, 0, 1.0]])
+    Ki = np.linalg.inv(K)
+    L, ln = _card_lines(img)
+    if len(L) < MIN_LINES:
+        return None, 0.0, 0.0
+    p = Ki @ np.c_[L[:, :2], np.ones(len(L))].T
+    q = Ki @ np.c_[L[:, 2:], np.ones(len(L))].T
+
+    def off_axis(v):
+        R = cv2.Rodrigues(np.asarray(v, float))[0]
+        a, b = R @ p, R @ q
+        a, b = a[:2] / a[2], b[:2] / b[2]
+        return (np.degrees(np.arctan2(b[1] - a[1], b[0] - a[0])) + 45) % 90 - 45
+
+    def cost(v, scale):
+        # saturating, so a sleeve or a signature stroke costs the same however
+        # wrong it is and can't pull the fit
+        return float((ln * (1 - np.exp(-(off_axis(v) / scale) ** 2))).sum())
+
+    grid = np.radians(np.arange(-35, 36, 5))
+    v = min(((x, y, z) for x in grid for y in grid
+             for z in np.radians(np.arange(-12, 13, 4))), key=lambda v: cost(v, 3.0))
+    for scale in (3.0, 1.0, 0.5):
+        v = minimize(cost, v, args=(scale,), method="Nelder-Mead",
+                     options=dict(xatol=1e-6, fatol=1e-3, maxiter=2000)).x
+    R = cv2.Rodrigues(np.asarray(v, float))[0]
+    level = float(ln[np.abs(off_axis(v)) < 1].sum() / ln.sum())
+    if level < MIN_LEVEL:
+        return None, 0.0, level
+    return K @ R @ Ki, float(np.degrees(np.arccos(np.clip(R[2, 2], -1, 1)))), level
+
+
+def _apply_level(img, H):
+    """Warp by H onto a canvas that holds the whole result: (image, valid)."""
+    h, w = img.shape[:2]
+    if H is None:
+        return img, np.ones((h, w), bool)
+    c = cv2.perspectiveTransform(np.float32([[[0, 0], [w, 0], [w, h], [0, h]]]), H)[0]
+    lo = c.min(0)
+    size = tuple(int(x) for x in np.ceil(c.max(0) - lo))
+    H = np.array([[1, 0, -lo[0]], [0, 1, -lo[1]], [0, 0, 1]]) @ H
+    out = cv2.warpPerspective(img, H, size, flags=cv2.INTER_LANCZOS4)
+    return out, cv2.warpPerspective(np.ones((h, w), np.uint8), H, size) > 0
+
+
+# ------------------------------------------------------------------- the merge
+
+def _excess(Y, V, tol):
+    """How far each shot sits from the clean view of each spot, in units of the
+    tolerance: past 1 it is a reflection. Also returns that clean view.
+
+    Clean is the *darkest* shot, not the median: with three shots, two of them
+    glaring at one spot is ordinary, and then the median is glare. But not always
+    the darkest. The phone reflects too, as a dark patch where it blocks the room,
+    and an embossed border lit from the side is dimmer between its sparkles; in
+    both, one shot is wrongly dark while the others agree. So when the next two up
+    match each other, they are believed and the dark one is left out. Two streaks
+    don't match like that unless both are blown, which BLOWN rules out.
+
+    That vote, and any faint excess, is judged on a blur wider than defocus. Up
+    close a sharp shot differs from soft ones exactly as if it were at fault --
+    its pen strokes are darker, the paper between them brighter -- and three soft
+    shots outvoted the sharp one stroke by stroke. Defocus moves light around
+    without adding any, so at REGION scale it vanishes. Only a strong excess is
+    taken at face value up close, which is what keeps thin streaks.
+    """
+    n = len(Y)
+    cover = np.stack([_blur(v.astype(np.float32), REGION) for v in V])
+    wide = np.stack([_blur(y * v, REGION) for y, v in zip(Y, V)]) / np.maximum(cover, 1e-3)
+    wide[~V] = np.inf
+    dark = np.zeros_like(Y)
+    voters = V.copy()
+    if n > 2:
+        order = np.argsort(wide, 0)
+        first, second, third = (np.take_along_axis(wide, order[r:r + 1], 0)[0] for r in range(3))
+        ok = np.isfinite(third)
+        first, second, third = (np.where(ok, r, 0) for r in (first, second, third))
+        agree = ok & (second < BLOWN) & (third - second < GLARE_FLOOR + GLARE_TOL * second)
+        # Two streaks that cross in brightness match too, along a thin line
+        agree = cv2.morphologyEx(agree.astype(np.uint8), cv2.MORPH_OPEN, _disc(AGREE_MIN)) > 0
+        short = np.where(agree, (second - first) / (GLARE_FLOOR + tol * second), 0)
+        np.put_along_axis(dark, order[:1], short[None].astype(np.float32), 0)
+        # It loses its vote out to the rim of the patch as well. There it falls
+        # just short of being too dark, and as the baseline it would turn the
+        # clean shots into glare all the way round.
+        for i in range(n):
+            out = cv2.dilate((dark[i] >= 1).astype(np.uint8), _disc(AGREE_RIM)) > 0
+            voters[i] &= ~(out & agree)
+
+    def darkest(x):
+        m = np.where(voters, x, np.inf).min(0)
+        return np.where(np.isfinite(m), m, 0).astype(np.float32)
+
+    lo = np.stack([_blur(y, 2) for y in Y])
+    # Grown a few px first: half a pixel off at a card edge and one shot reads dark
+    base = darkest(np.stack([cv2.dilate(y, _disc(7)) for y in lo]))
+    near = np.maximum(lo - base, 0) / (GLARE_FLOOR + tol * base)
+    base_wide = darkest(wide)
+    far = np.maximum(np.where(V, wide, 0) - base_wide, 0) / (GLARE_FLOOR + tol * base_wide)
+    bright = np.where(near > STRONG, near, np.minimum(near, far))
+    return np.maximum(bright, dark) * V, base
+
+
+def _halo(E):
+    """1 at a shot's own large reflections, fading to 0 over `HALO_REACH`.
+
+    A lamp doesn't reflect alone: the phone and hand holding it are beside it, as
+    bands too faint to be called glare. Nothing about the band gives it away. It is
+    darker than the clean shot, so the clean shot is the one that looks veiled, and
+    where the merge crossed from one to the other the band's outline was left on a
+    plain backdrop. What does give it away is where it is.
+    """
+    big = cv2.morphologyEx((E > HALO_FROM).astype(np.uint8), cv2.MORPH_OPEN, _disc(HALO_MIN))
+    if not big.any():
+        return np.zeros(E.shape, np.float32)
+    return np.clip(1 - cv2.distanceTransform(1 - big, cv2.DIST_L2, 5) / HALO_REACH, 0, 1)
+
+
+def _desk(pale):
+    """1 on the desk, 0 on the prints: whatever paper doesn't enclose. A gap with
+    prints all round it is indistinguishable from a picture here and counts as
+    print, which only means it is chosen the way a print is."""
+    shut = cv2.morphologyEx(pale.astype(np.uint8), cv2.MORPH_CLOSE, _disc(INK_MARGIN))
+    outer = cv2.findContours(shut, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]
+    big = [c for c in outer if cv2.contourArea(c) > DESK_MIN_PRINT * pale.size]
+    return 1 - cv2.drawContours(np.zeros(pale.shape, np.uint8), big, -1, 1,
+                                cv2.FILLED).astype(np.float32)
+
+
+def _even_weights(E, V, desk):
+    """Weights for the desk, which has to look even rather than be reflection-free.
+
+    Wood carries a broad sheen that differs from shot to shot. Choosing the best
+    shot of each spot, as on the prints, stitched those together with an outline
+    round every patch, and the desk came out blotched as if it were wet though no
+    shot had a mark on it. So the choice here varies over `DESK_SMOOTH`, and a shot
+    fades out well before its own edge. Returns (weights, where there are any).
+    """
+    under = _blur(desk, DESK_SMOOTH) + 1e-3
+    wt = []
+    for e, v in zip(E, V):
+        sheen = _blur(np.minimum(e, GLARE_CAP) * desk, DESK_SMOOTH) / under
+        inside = np.ones(v.shape, np.float32) if v.all() else np.clip(
+            cv2.distanceTransform(v.astype(np.uint8), cv2.DIST_L2, 5) / (2 * DESK_SMOOTH), 0, 1)
+        wt.append(np.exp(-DESK_COST * sheen) * inside * inside * (3 - 2 * inside))
+    wt = np.stack(wt)
+    total = wt.sum(0)
+    return wt / np.maximum(total, 1e-9), (total > 1e-6).astype(np.float32)
+
+
+def _parallax(ref_y, y, clean):
+    """A dense, smooth flow from the reference to this shot, from glare-free
+    pixels only.
+
+    Under a reflection there is nothing to measure, so the flow is carried in
+    from the sides, at ever wider scales until something is in reach. Letting it
+    fall to zero there instead put waves in the straight edge of a print's
+    picture wherever a streak crossed it.
+    """
+    def g8(v):
+        return to_srgb(np.clip(v, 0, 1)).round().astype(np.uint8)
+    fl = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM).calc(
+        g8(ref_y), g8(y), None)
+    # The wide margin is for blown streaks only. Around every faint veil it cost
+    # the edges of dark pictures their only evidence, and one bulged by 2 px.
+    blown = np.maximum(ref_y, y) > BLOWN
+    m = cv2.erode(clean.astype(np.float32), np.ones((9, 9)))
+    m *= cv2.erode((~blown).astype(np.float32), np.ones((FLOW_MARGIN, FLOW_MARGIN)))
+    m *= np.hypot(fl[..., 0], fl[..., 1]) < FLOW_MAX
+    if not m.any():
+        return np.zeros_like(fl)
+    out = np.tile(np.float32([np.median(fl[..., c][m > 0]) for c in (0, 1)]), (*m.shape, 1))
+    for sigma in (FLOW_SMOOTH * 8, FLOW_SMOOTH * 4, FLOW_SMOOTH * 2, FLOW_SMOOTH):
+        # each finer scale is pulled toward the coarser by its lack of evidence
+        den = _blur(m, sigma)
+        out = np.dstack([(_blur(fl[..., c] * m, sigma) + 0.1 * out[..., c]) / (den + 0.1)
+                         for c in (0, 1)])
+    return out
+
+
+def _shift(img, flow, interp=cv2.INTER_LANCZOS4):
+    h, w = img.shape[:2]
+    gx, gy = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+    return cv2.remap(img, gx + flow[..., 0], gy + flow[..., 1], interp)
+
+
+def _lighting(ref_y, y, both):
+    """The slow drift in illumination between two shots, as a gain field for the
+    second: a cubic surface in log ratio, fitted so that outliers don't count.
+
+    It has to be stiff. Matching locally (an 80 px blur) was tried and took a
+    whole print's worth of sheen for lighting, evened it out, and left the glare
+    test nothing to see -- the pebbled border then won on sharpness although the
+    other three shots were clean there. Falloff and the phone's own shadow span
+    the desk; sheen spans a print.
+    """
+    h, w = y.shape
+    a, b = (cv2.resize(_blur(v, 6), (w // 8, h // 8), interpolation=cv2.INTER_AREA)
+            for v in (ref_y, y))
+    m = cv2.resize(both.astype(np.float32), (w // 8, h // 8), interpolation=cv2.INTER_AREA) > 0.99
+    # card edges carry the misalignment, near-black carries nothing but noise
+    m &= (a > 0.004) & (b > 0.004)
+
+    def basis(hh, ww):
+        gy, gx = np.mgrid[0:hh, 0:ww].astype(np.float32)
+        gx, gy = gx / max(ww - 1, 1) - 0.5, gy / max(hh - 1, 1) - 0.5
+        return np.stack([gx ** (p - q) * gy ** q
+                         for p in range(LIGHT_ORDER + 1) for q in range(p + 1)], -1)
+
+    A = basis(*a.shape)
+    if m.sum() < 10 * A.shape[-1]:
+        return np.ones_like(y)
+    A, r = A[m], np.log(a[m] / b[m])
+    c = np.zeros(A.shape[1], np.float32)
+    c[0] = np.median(r)
+    for _ in range(15):
+        wt = np.exp(-0.5 * ((r - A @ c) / LIGHT_SCATTER) ** 2) + 1e-6
+        # the ridge keeps the surface from diving where a shot has no coverage
+        c = np.linalg.solve((A * wt[:, None]).T @ A + 1e-5 * wt.sum() * np.eye(len(c)),
+                            (A * wt[:, None]).T @ r).astype(np.float32)
+    lo, hi = np.percentile(A @ c, (0, 100))
+    return np.exp(np.clip(basis(h, w) @ c, lo, hi)).astype(np.float32)
+
+
+def _biggest_rect(ok: np.ndarray):
+    """Largest all-True axis-aligned rectangle, (x0, y0, x1, y1). Straightening
+    leaves slanted blank corners; this is what's left once they're cut off."""
+    best, area = (0, 0, ok.shape[1], ok.shape[0]), 0
+    run = np.zeros(ok.shape[1] + 1, int)
+    for y, row in enumerate(ok):
+        run[:-1] = np.where(row, run[:-1] + 1, 0)
+        stack = []
+        for x, r in enumerate(run):
+            start = x
+            while stack and stack[-1][1] >= r:
+                start, tall = stack.pop()
+                if tall * (x - start) > area:
+                    area, best = tall * (x - start), (start, y - tall + 1, x, y + 1)
+            stack.append((start, r))
+    return best
+
+
+def merge(shots: list, names: list = None, f35s: list = None, ref: int = None,
+          level: bool = True):
+    """Merge shots of one layout. Returns (uint8 BGR, reports, stats).
+
+    `stats` says what the merge could not vouch for: `one_shot`, the share of the
+    output only one shot covers, where a reflection has nothing to be compared
+    with; and `stuck`, the share blown out in every shot that covers it.
+    """
+    names = names or [f"shot {i}" for i in range(len(shots))]
+    f35s = f35s or [None] * len(shots)
+    reports = [ShotReport(name=n) for n in names]
+
+    # Three at once: each alignment holds several full-size float frames, and
+    # more than that trades cores for swap.
+    with ThreadPoolExecutor(3) as pool:
+        fits = list(pool.map(straighten, shots, f35s))
+        for r, (H, r.tilt, r.level) in zip(reports, fits):
+            r.straightened = H is not None
+        if ref is None:
+            tilts = [r.tilt if r.straightened else np.inf for r in reports]
+            low = min(tilts)
+            ref = 0 if np.isinf(low) else next(i for i, t in enumerate(tilts)
+                                               if t <= low + REF_TIE)
+        reports[ref].reference = True
+        ref_img, ref_valid = _apply_level(shots[ref], fits[ref][0] if level else None)
+
+        def run(i):
+            lin, valid, rep = align(ref_img, shots[i], names[i], ref_valid=ref_valid)
+            # Lanczos rings against the blank past a shot's edge
+            return i, lin, valid if valid is None else (
+                cv2.erode(valid.astype(np.uint8), np.ones((15, 15)),
+                          borderValue=0) > 0), rep
+        aligned = list(pool.map(run, [i for i in range(len(shots)) if i != ref]))
+
+    idx, lins, valids = [ref], [to_linear(ref_img).astype(np.float32)], [ref_valid]
+    for i, lin, valid, rep in aligned:
+        reports[i].align, reports[i].failed = rep, rep.failed
+        if not rep.failed:
+            idx.append(i)
+            lins.append(lin.astype(np.float32))
+            valids.append(valid)
+    del aligned
+    H, W = ref_img.shape[:2]
+    k = min(1.0, ANALYSIS / max(H, W))
+    h, w = round(H * k), round(W * k)
+
+    def small(x, interp=cv2.INTER_AREA):
+        return cv2.resize(x, (w, h), interpolation=interp)
+
+    def full(x):
+        return cv2.resize(x, (W, H), interpolation=cv2.INTER_LINEAR)
+
+    V = np.stack([small(v.astype(np.uint8), cv2.INTER_NEAREST) > 0 for v in valids])
+    Y = np.stack([_luma(small(l)) for l in lins])
+    n = len(lins)
+
+    # --- parallax between stacked prints
+    E, _ = _excess(Y, V, GLARE_TOL_ROUGH)
+    for i in range(1, n):
+        flow = _parallax(Y[0], Y[i], V[0] & V[i] & (E[0] < 1) & (E[i] < 1))
+        big = full(flow) / k
+        lins[i] = np.maximum(_shift(lins[i], big), 0)
+        valids[i] = _shift(valids[i].astype(np.uint8), big, cv2.INTER_NEAREST) > 0
+        V[i] = small(valids[i].astype(np.uint8), cv2.INTER_NEAREST) > 0
+        Y[i] = _luma(small(lins[i]))
+
+    # --- even out the lighting, shot by shot, so what is left above the darkest
+    # is reflection. Moving the phone moves its shadow and the falloff: up to 20%
+    # on bare paper, which hides sheen and shows as patches where shots meet.
+    light = np.ones_like(Y)
+    for i in range(1, n):
+        light[i] = _lighting(Y[0], Y[i], V[0] & V[i])
+        Y[i] *= light[i]
+    E, base = _excess(Y, V, GLARE_TOL)
+
+    # --- did anything move? Asked last, because before the flow parallax looks
+    # exactly like a nudged print. Glare can't be masked out here: a print that
+    # moved differs from itself as much as a streak does, and would be masked with
+    # it. But a streak correlates with nothing, so it upsets a tile or two at
+    # most (3 on the real shots) where a print takes a whole patch of them.
+    clean = np.stack([(cv2.dilate(e, _disc(GLARE_GROW)) < 1) & v for e, v in zip(E, V)])
+    grey = [to_srgb(np.clip(y, 0, 1)).astype(np.float32) for y in Y]
+    for i in range(1, n):
+        d, ok, _ = _tile_shifts(grey[0], grey[i], 20, V[0] & V[i])
+        off = ok & (np.hypot(d[..., 0], d[..., 1]) > MOVE_TOL)
+        size = cv2.connectedComponentsWithStats(off.astype(np.uint8))[2][1:, cv2.CC_STAT_AREA]
+        reports[idx[i]].moved = int(size[size >= MOVE_TILES].sum())
+
+    # --- choose: least reflection first, best focus among those
+    glare = np.stack([_blur(cv2.dilate(np.minimum(e, GLARE_CAP), _disc(GLARE_GROW)), 5) for e in E])
+    # On bare paper the focus rule runs backwards. The border is embossed, and lit
+    # at a low angle it glitters without getting much brighter on average, so the
+    # test above lets it by and the focus test would then pick it for its detail.
+    # Paper has none: whichever shot is smoothest there is the clean one.
+    # Paper is judged on the typical shot: a glittering border can be *darker* than
+    # a clean one between its sparkles, so the darkest view alone doesn't look
+    # like paper there. It still has to be half-way so, or a black jacket glaring
+    # in two shots of three would pass.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)     # spots no shot covers
+        typical = np.nan_to_num(np.nanmedian(np.where(V, Y, np.nan), 0)).astype(np.float32)
+    white = np.percentile(typical, 97)
+    pale = (_blur(typical, 2) > BARE * white) & (base > BARE / 2 * white)
+    # Pen strokes are thin enough to blur into the paper in all of the above, and
+    # then the sharp shot's handwriting is what gets punished. Ink has a colour
+    # (or is black) in whichever shot shows it best; glitter is as white as paper.
+    ink = np.zeros((h, w), bool)
+    for lin, v in zip(lins, V):
+        c = _blur(small(lin), 1)
+        if (pale & v).any():
+            c = c / np.maximum(np.median(c[pale & v], 0), 1e-4)
+        top = c.max(-1)
+        ink |= v & ((top - c.min(-1) > INK_CHROMA * top) | (top < 0.4))
+    paper = cv2.erode((pale & ~ink).astype(np.float32), _disc(INK_MARGIN))
+    bare = _blur(paper, GLITTER_SIGMA)
+    # The border with its handwriting filled back in: captions want the sharp shot
+    border = np.maximum(bare, _blur(cv2.morphologyEx(
+        pale.astype(np.float32), cv2.MORPH_CLOSE, _disc(INK_MARGIN)), 3))
+    focus, glitter = [], []
+    for lin, c in zip(lins, clean):
+        # at full size -- defocus does not survive the shrink -- and over clean
+        # pixels only, or the hard rim of a streak counts as detail
+        lap = cv2.Laplacian(_blur(np.log(np.maximum(_luma(lin), 1e-3)), 1), cv2.CV_32F, ksize=3)
+        lap = small(lap * lap)
+        glitter.append(np.log(_blur(lap * paper, GLITTER_SIGMA) / (bare + 1e-3) + GLITTER_FLOOR))
+        c = c.astype(np.float32) * (1 - paper)
+        focus.append(np.log((_blur(lap * c, FOCUS_SIGMA) + 1e-7)
+                            / (_blur(c, FOCUS_SIGMA) + 1e-3)))
+    focus = np.stack(focus)
+    glitter = np.stack(glitter)
+    glitter -= np.where(V.any(0), np.where(V, glitter, np.inf).min(0), 0)
+    glitter[~V] = 0
+    score = (np.maximum(FOCUS_WEIGHT * (focus - focus.max(0)), -FOCUS_CAP)
+             - np.minimum(GLITTER_COST * bare * glitter, GLITTER_CAP)
+             - HALO_COST * (1 - border) * np.stack([_halo(e) for e in E])
+             - GLARE_COST * glare)
+    score[~V] = -1e6
+    wt = np.exp(score - score.max(0))
+    wt /= wt.sum(0)
+    desk = _blur(_desk(pale), 2)
+    even, some = _even_weights(E, V, desk)
+    wt += desk * some * (even - wt)
+
+    total = np.zeros((H, W), np.float32)
+    out = np.zeros((H, W, 3), np.float32)
+    stuck = np.ones((H, W), bool)
+    for i in range(n):
+        a = full(wt[i].astype(np.float32)) * valids[i]
+        total += a
+        out += (a * full(light[i]))[..., None] * lins[i]
+        # judged before the lighting match, on the shot's own terms
+        stuck &= ~valids[i] | (_luma(lins[i]) / _gain(reports[idx[i]]) > 0.97)
+        lins[i] = None
+    seen = total > 1e-6
+    out /= np.maximum(total, 1e-6)[..., None]
+
+    sk = min(1.0, 400 / max(H, W))
+    cover = cv2.resize(seen.astype(np.float32), None, fx=sk, fy=sk, interpolation=cv2.INTER_AREA)
+    x0, y0, x1, y1 = (int(round(c / sk)) for c in _biggest_rect(cover > 0.999))
+    crop = np.s_[y0:min(y1, H), x0:min(x1, W)]
+    small_crop = np.s_[int(y0 * k):int(y1 * k), int(x0 * k):int(x1 * k)]
+    for i, r in enumerate(idx):
+        v = V[i][small_crop]
+        reports[r].glare = float((E[i][small_crop] > 1)[v].mean()) if v.any() else 0.0
+        reports[r].share = float(wt[i][small_crop].mean())
+    stats = dict(one_shot=float((V[(slice(None),) + small_crop].sum(0) < 2).mean()),
+                 stuck=float((stuck & seen)[crop].mean()))
+    return (to_srgb(np.clip(out[crop], 0, 1)).round().astype(np.uint8), reports, stats)
+
+
+def _gain(rep: ShotReport) -> float:
+    return float(np.mean(rep.align.gains)) if rep.align else 1.0
+
+
+# ------------------------------------------------------------------------ CLI
+
+def describe(r: ShotReport) -> str:
+    tilt = f"tilt={r.tilt:4.1f}°" if r.straightened else "tilt=   ? "
+    if r.failed:
+        return f"{r.name:<34} {tilt}  SKIPPED: {r.failed}"
+    how = ("reference" if r.reference
+           else f"{r.align.inliers}/{r.align.matches} inliers")
+    return (f"{r.name:<34} {tilt}  {how:<18}  glare={r.glare:5.1%}  share={r.share:4.0%}"
+            + (f"  MOVED: {r.moved} regions" if r.moved else ""))
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("files", nargs="+", help="shots of the same layout, in any order")
+    ap.add_argument("-o", "--out", help="output file (required unless --check)")
+    ap.add_argument("--check", action="store_true", help="report, write nothing")
+    ap.add_argument("--ref", help="which of the files sets the framing (default: the "
+                                  "one nearest straight-on)")
+    ap.add_argument("--no-level", action="store_true",
+                    help="keep the reference's own perspective")
+    ap.add_argument("--quality", type=int, default=96, help="JPEG quality")
+    args = ap.parse_args()
+
+    # A merge kept beside its shots is caught by the next `*.jpg`, and would win:
+    # it is the straightest and has no glare, old mistakes included.
+    old = [f for f in args.files if ".merge." in os.path.basename(f).lower()]
+    if old:
+        print(f"leaving out {', '.join(map(os.path.basename, old))}: already a merge",
+              file=sys.stderr)
+        args.files = [f for f in args.files if f not in old]
+    if len(args.files) < 2:
+        print("need at least two shots to merge", file=sys.stderr)
+        return 2
+    if not args.out and not args.check:
+        print("give -o OUT, or --check to report without writing", file=sys.stderr)
+        return 2
+    if args.ref and args.ref not in args.files:
+        print(f"--ref {args.ref} is not one of the files given", file=sys.stderr)
+        return 2
+    # All checked before the work, not after it: see focusmerge.
+    if args.out:
+        ext = os.path.splitext(args.out)[1].lower()
+        if ext not in WRITABLE:
+            print(f"can't write '{ext or args.out}' -- use one of: "
+                  f"{', '.join(sorted(WRITABLE))}", file=sys.stderr)
+            return 2
+        if os.path.realpath(args.out) in map(os.path.realpath, args.files):
+            print(f"{args.out} is one of the shots; source photos are never "
+                  f"overwritten", file=sys.stderr)
+            return 2
+
+    shots = []
+    for path in args.files:
+        img = cv2.imread(path)
+        if img is None:
+            print(f"can't read {path}", file=sys.stderr)
+            return 1
+        shots.append(img)
+    names = [os.path.basename(p) for p in args.files]
+    f35s = [focal_35mm(p) for p in args.files]
+
+    out, reports, stats = merge(shots, names, f35s, level=not args.no_level,
+                                ref=args.files.index(args.ref) if args.ref else None)
+    for r in reports:
+        print(describe(r))
+    sys.stdout.flush()
+
+    ref = next(i for i, r in enumerate(reports) if r.reference)
+    used = [r for r in reports if not r.failed]
+    if len(used) < 2:
+        print("\nNothing lined up with the reference; there is nothing to merge.",
+              file=sys.stderr)
+        return 1
+    if not args.no_level:
+        if not reports[ref].straightened:
+            print("\nCouldn't find enough card edges to straighten by, so the "
+                  "perspective is as shot.", file=sys.stderr)
+        elif f35s[ref] is None:
+            print(f"\nNo focal length in {names[ref]}; assumed {DEFAULT_F35:.0f} mm. "
+                  f"Edges will be square, but proportions may be slightly off.",
+                  file=sys.stderr)
+    if any(r.moved for r in used):
+        print("\nSomething still doesn't line up between shots -- a print that was "
+              "nudged? Check for ghosting, or drop the offending shot.", file=sys.stderr)
+    if stats["stuck"] > 0.0005:
+        print(f"\n{stats['stuck']:.2%} of the frame is blown out in every shot that "
+              f"covers it; there was no clean view to take. Another angle would fix "
+              f"it.", file=sys.stderr)
+    if stats["one_shot"] > 0.02:
+        print(f"\n{stats['one_shot']:.0%} of the frame is in only one shot, so a "
+              f"reflection there can't be told apart.", file=sys.stderr)
+
+    size = f"{out.shape[1]}x{out.shape[0]}"
+    if args.check:
+        print(f"\n--check: {size} merge not written")
+        return 0
+    if not cv2.imwrite(args.out, out, [cv2.IMWRITE_JPEG_QUALITY, args.quality]):
+        print(f"couldn't write {args.out}", file=sys.stderr)
+        return 1
+    _copy_exif(args.files[ref], args.out, out.shape[1], out.shape[0])
+    print(f"\n-> {args.out}  ({size}, framing and EXIF from {names[ref]})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

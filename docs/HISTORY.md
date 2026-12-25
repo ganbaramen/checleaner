@@ -2074,6 +2074,51 @@ and reverting both of Python's guards to `<` fails
 `test_crushed_black_still_has_a_black_point` with a NaN black point. Reverting
 just one of Python's two guards does *not* fail it, because the other covers.
 
+## 2026-12-25 — Reflections: `tools/glaremerge.py`
+
+Three layouts of glossy prints, each shot from several angles so that the lamp lands
+somewhere different: `20261224_set1` (4 shots), `20261224_set2` (3) and
+`20261219_ramen_a`–`d` (4, no EXIF). focusmerge could not take this on: it picks by
+sharpness, and glare is the sharpest thing there. New tool, sharing its `align()`.
+
+| set | tilts | caption detail vs best shot | picture detail |
+|---|---|---|---|
+| set1 | 22.3 / 0.9 / 13.7 / 0.9° | 0.96 | 0.92 |
+| set2 | 0.2 / 13.7 / 6.4° | 0.95 | 0.95 |
+| ramen | 3.7 / 10.6 / 4.5 / 1.0° | 0.97 | 0.99 |
+
+(Median over 100 px tiles of the merge's Laplacian against the sharpest source of the
+same tone.) No streak is left in any of them. Set1 keeps small patches of glittering
+border texture on the middle and bottom rows.
+
+What went wrong on the way, since each looked plausible until a real photo broke it:
+
+- **Median as the clean view**: two of set2's three shots glare on one print.
+- **Darkest as the clean view**: the phone's own reflection is a dark blob.
+- **Local lighting match**: evened a print's sheen out before it could be detected.
+- **Zero flow under glare**: wavy picture edges.
+- **The glitter rule uncapped**: chose a blown streak for being smooth.
+- **Soft handwriting**: set1's captions had 0.80 of the best shot's detail, and it
+  took three fixes (`GLITTER_FLOOR`, `REGION`, the ink mask) to reach 0.97. It was
+  visible at 100 % and invisible in a thumbnail; the measurement settled it.
+- **Movement asked of glare-free pixels only**: could never fire. The synthetic
+  nudged print found that, not the photos, none of which has one.
+- **A phantom band on a plain backdrop** (set2, the reindeer pair): the phone's faint
+  reflection in `041628200`, cut off where the merge switched to `041640414`. Hence
+  `HALO_*`. A soft trace remains, because `041640414` has a fainter arc of its own
+  there and `041652891` has the lamp; set1 shows the backdrop is really plain.
+- **A blotched desk** (ramen, and one patch in set2): the spot-by-spot choice drew
+  outlines on the wood, invisible until the colour pass lifted it. The desk is now
+  blended instead; the prints came out the same to within a level or two.
+- **A merge fed back into itself**: kept beside its shots, `*.jpg` picks it up, and it
+  wins on straightness and lack of glare. Files named `.MERGE.` are now left out.
+- **A frame aligned to nonsense**: 320 matches crowded on one repeating feature
+  agreed to 0.06 px on a view that smeared the frame into streaks. Also found by a
+  drawn scene. `align()` now refuses a homography no camera could produce
+  (`_plausible`), which covers focusmerge as well.
+- **`LSD_REFINE_ADV`**: 55 s on one noisy synthetic frame. `STD` gives the same
+  tilts on all eleven shots.
+
 ## Known unfixable, so nobody re-litigates them
 
 - **Blown white references.** Where the paper is already clipped in the original
