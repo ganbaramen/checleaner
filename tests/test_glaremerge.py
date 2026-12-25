@@ -235,6 +235,28 @@ def test_the_desk_is_not_left_blotched():
     assert steepest(out) < 1.3 * worst, f"{steepest(out):.2f} levels/px; the shots reach {worst:.2f}"
 
 
+def test_wood_enclosed_by_prints_is_desk_and_a_dark_picture_is_not():
+    """Set1 has a gap in the middle with prints on every side. Its outline is a
+    picture's, so the colour of the wood has to tell the two apart."""
+    rng = np.random.default_rng(2)
+    wood, backdrop = np.float32([0.012, 0.018, 0.035]), np.float32([0.035, 0.03, 0.025])
+    scene = np.empty((700, 900, 3), np.float32)
+    scene[:] = wood
+    scene[150:550, 150:750] = 0.7
+    gap, picture, jacket = np.s_[200:500, 190:340], np.s_[200:500, 380:530], np.s_[200:500, 570:710]
+    scene[gap] = wood * 1.15
+    scene[picture] = backdrop
+    scene[jacket] = wood * 0.3              # black cloth in the same warm light
+    grain = cv2.GaussianBlur(rng.normal(0, 1, scene.shape[:2]).astype(np.float32), (0, 0), 6)
+    scene *= np.exp(0.3 * grain / grain.std())[..., None]
+    scene[:, -80:] *= (backdrop / wood) ** 2        # past the edge of the desk
+    scene[:60, :300] = scene[-60:, :300] = 0        # corners no shot covers
+    desk = gm._desk(scene.mean(-1) > 0.3, scene)
+    assert desk[:100].all() and not desk[160:190, 160:740].any()
+    assert desk[gap][20:-20, 20:-20].all(), "the gap was taken for a picture"
+    assert not desk[picture].any() and not desk[jacket].any(), "a picture was taken for desk"
+
+
 def _stack(*frames):
     Y = np.stack([np.float32(f) for f in frames])
     return Y, np.ones(Y.shape, bool)

@@ -1210,6 +1210,12 @@ desk looked wet in blotches that no shot has. It needs to look even, not to be
 reflection-free, so outside the prints (`_desk`) the shots are blended over
 `DESK_SMOOTH` = 80 px (`_even_weights`) and each fades out before its own edge.
 
+Wood with prints on every side has a picture's outline, so there the colour decides:
+an enclosed gap is desk if `DESK_ALIKE` = 0.7 of it is within `DESK_SIGMA` = 2 spreads
+of the open desk's colour. Set1's gap scores 1.00; the highest picture in the three
+real sets scores 0.34. That margin depends on trimming the sample of wood first
+(`DESK_TRIMS`): with the floor past the desk's edge left in, a black shirt scored 0.94.
+
 What it cannot vouch for, it says: glare present in every shot, area only one shot
 covers, and prints that still don't line up after step 3. What it can't see is a faint
 *veil* that all but one shot share. Where that one is usable its true colour comes

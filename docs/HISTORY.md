@@ -2109,7 +2109,9 @@ What went wrong on the way, since each looked plausible until a real photo broke
   there and `041652891` has the lamp; set1 shows the backdrop is really plain.
 - **A blotched desk** (ramen, and one patch in set2): the spot-by-spot choice drew
   outlines on the wood, invisible until the colour pass lifted it. The desk is now
-  blended instead; the prints came out the same to within a level or two.
+  blended instead; the prints came out the same to within a level or two. Set1's gap
+  in the middle, with prints all round it, passed for a picture and stayed blotched
+  until its colour was checked as well.
 - **A merge fed back into itself**: kept beside its shots, `*.jpg` picks it up, and it
   wins on straightness and lack of glare. Files named `.MERGE.` are now left out.
 - **A frame aligned to nonsense**: 320 matches crowded on one repeating feature

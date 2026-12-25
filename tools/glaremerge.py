@@ -93,6 +93,12 @@ HALO_COST = 8.0             # off the border only, where GLITTER_COST doesn't ap
 DESK_SMOOTH = 80.0          # px
 DESK_COST = 3.0
 DESK_MIN_PRINT = 0.004      # share of the frame; smaller pale things are on the desk
+DESK_CLEAR = 41             # px
+DESK_SIGMA = 2.0
+DESK_TRIMS = 7
+DESK_ALIKE = 0.7            # share of a gap that is wood-coloured; set1's is 1.00 and
+                            # the most any picture in the three real sets has is 0.34
+DESK_GAP_MIN = 2000         # px; slivers of a picture can match by chance
 LIGHT_ORDER = 3             # polynomial surface for a shot's lighting
 LIGHT_SCATTER = 0.08        # log units; further off the surface than this fades out
 
@@ -309,15 +315,38 @@ def _halo(E):
     return np.clip(1 - cv2.distanceTransform(1 - big, cv2.DIST_L2, 5) / HALO_REACH, 0, 1)
 
 
-def _desk(pale):
-    """1 on the desk, 0 on the prints: whatever paper doesn't enclose. A gap with
-    prints all round it is indistinguishable from a picture here and counts as
-    print, which only means it is chosen the way a print is."""
+def _desk(pale, colour):
+    """1 on the desk, 0 on the prints: whatever paper doesn't enclose, plus any gap
+    it does enclose that is the colour of the wood outside. By shape alone a gap
+    with prints all round it is a picture, and it was blotched for being one."""
     shut = cv2.morphologyEx(pale.astype(np.uint8), cv2.MORPH_CLOSE, _disc(INK_MARGIN))
     outer = cv2.findContours(shut, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]
     big = [c for c in outer if cv2.contourArea(c) > DESK_MIN_PRINT * pale.size]
-    return 1 - cv2.drawContours(np.zeros(pale.shape, np.uint8), big, -1, 1,
-                                cv2.FILLED).astype(np.float32)
+    prints = cv2.drawContours(np.zeros(pale.shape, np.uint8), big, -1, 1, cv2.FILLED)
+    desk = 1 - prints
+
+    # What the wood looks like, from the desk well clear of the paper and of any
+    # corner no shot covers, less what isn't wood: a floor past the desk's edge, or
+    # a few pixels blurred into black, stretch the spread until pictures pass too.
+    c = np.log(np.maximum(_blur(colour, 6), 1e-4))
+    open_desk = desk & (colour.max(-1) > 0)
+    wood = c[cv2.erode(open_desk.astype(np.uint8), _disc(DESK_CLEAR), borderValue=1) > 0]
+    if len(wood) < DESK_GAP_MIN:
+        return desk.astype(np.float32)
+    keep = np.ones(len(wood), bool)
+    for _ in range(DESK_TRIMS):
+        mid = np.median(wood[keep], 0)
+        inv = np.linalg.inv(np.cov((wood[keep] - mid).T) + 1e-3 * np.eye(3))
+        keep = np.einsum("ni,ij,nj->n", wood - mid, inv, wood - mid) < 9
+    like = np.einsum("...i,ij,...j", c - mid, inv, c - mid) < DESK_SIGMA ** 2
+    hole = prints & (1 - shut)
+    core = cv2.erode(hole, _disc(DESK_CLEAR)) > 0
+    n, label = cv2.connectedComponents(hole)
+    size = np.bincount(label[core], minlength=n)
+    match = np.bincount(label[core & like], minlength=n)
+    gap = (size > DESK_GAP_MIN) & (match > DESK_ALIKE * size)
+    gap[0] = False
+    return np.maximum(desk, gap[label]).astype(np.float32)
 
 
 def _even_weights(E, V, desk):
@@ -572,7 +601,12 @@ def merge(shots: list, names: list = None, f35s: list = None, ref: int = None,
     score[~V] = -1e6
     wt = np.exp(score - score.max(0))
     wt /= wt.sum(0)
-    desk = _blur(_desk(pale), 2)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        colour = np.nan_to_num(np.nanmedian(np.stack(
+            [np.where(v[..., None], small(lin) * g[..., None], np.nan)
+             for lin, v, g in zip(lins, V, light)]), 0)).astype(np.float32)
+    desk = _blur(_desk(pale, colour), 2)
     even, some = _even_weights(E, V, desk)
     wt += desk * some * (even - wt)
 
