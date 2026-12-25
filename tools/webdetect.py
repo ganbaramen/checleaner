@@ -153,6 +153,7 @@ def summarise(name: str, out: dict) -> dict:
         m = re.search(pattern, stats)
         return m.group(1) if m else default
 
+    # `kind` says single? for any near-miss, warned about or not, as report.csv does.
     # Read the page's own state, not its prose. The captions were the only thing
     # available before `lastDetection` existed, and they lie by omission: a crop
     # that also raises "orientation uncertain" shows *only* that warning, so two
@@ -161,7 +162,7 @@ def summarise(name: str, out: dict) -> dict:
         kind = "no-blob"
     elif det.get("cropped"):
         kind = "single"
-    elif "couldn't fit one card" in flags:
+    elif det.get("nearMiss"):
         kind = "single?"
     elif det.get("aligned"):
         kind = "multi-aligned"
@@ -182,8 +183,9 @@ def summarise(name: str, out: dict) -> dict:
         "fill": f"{det['fill']:.3f}" if det.get("fill") is not None else "-",
         "solidity": f"{det['solidity']:.3f}" if det.get("solidity") is not None else "-",
         # whether the single-card fit came from the glare-trimmed reading of the
-        # blob rather than the blob itself -- a change here moves no other field
-        "glare": "trimmed" if det.get("glareTrimmed") else "-",
+        # blob, or the brightest-paper one, rather than the blob itself -- a change here moves no other field
+        "glare": ("trimmed" if det.get("glareTrimmed") else
+                  "brightest" if det.get("paperOnly") else "-"),
         "windows": grab(r"photo windows(\d+)"),
         "prints": grab(r"prints seen(\d+)"),
         "tilt": grab(r"levelled(-?[\d.]+)°"),

@@ -189,13 +189,11 @@ http/https, which is why the tools can drive the local files directly.
 
 `checleaner.py` is the reference; `checleaner.html` is a nearly complete port.
 `MULTI_WINDOWS`, `CARD_EDGE_SHARP` and `TILT_COHERENCE` are calibrated against the
-app's own pixels, not copied — canvas decoding isn't `cv2`'s. Three things are
+app's own pixels, not copied — canvas decoding isn't `cv2`'s. Two things are
 desktop-only:
 
 - **Desk matching never can be ported.** Its target is a folder-wide median and the
   app sees one photo at a time. Not a gap to close.
-- **The brightest-paper look** (`_paper_only_detection`, § 3) isn't ported yet. It
-  would need its own calibration.
 - **Content reorientation is off on `file://`**, where the app keeps its manual ⟲/⟳
   buttons. Hosted, it works.
 

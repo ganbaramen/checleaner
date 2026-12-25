@@ -186,6 +186,17 @@ const SHEEN_ERODE = 3;
 const SHEEN_MIN_AREA = 0.002;
 // How much of the blob's box must survive for the sheen test to be believed.
 const SHEEN_KEEP_MIN = 0.40;
+// The single-card gate, shared with checleaner.py's CLI defaults.
+const ASPECT_LO = 1.53, ASPECT_HI = 1.64, MIN_FILL = 0.93, MIN_SOLIDITY = 0.97;
+// How card-like a four-corner fit must be before it is trusted over the blob's
+// minAreaRect, and the solidity floor it then earns. See cardQuad().
+const CARD_OPP_MIN = 0.97, CARD_AREA_MIN = 0.97, CARD_SOLIDITY_MIN = 0.95;
+// The last look, at only the brightest paper: how bright that is against the
+// frame's own white, how dim what it discards must be to be believed as desk,
+// and the share of the blob below which nothing much was cut. Ratios of the
+// frame's own white, so they carry over from checleaner.py; checked against a
+// sweep of this decoder too. See paperOnlyFit().
+const PAPER_STRICT = 0.80, DESK_DIM = 0.87, DESK_CUT_MIN = 0.02;
 
 const CROP_ASPECTS = [
   ["4:3", 4 / 3],
@@ -201,6 +212,11 @@ for (let i = 0; i < 256; i++) {
   const x = i / 255;
   LIN[i] = x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
 }
+// the same curve for values between bytes, which solveLevels() measures on
+const toLinear = v => {
+  const x = v / 255;
+  return x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
+};
 const toSRGB = v => {
   v = v < 0 ? 0 : v > 1 ? 1 : v;
   return (v <= 0.0031308 ? v * 12.92 : 1.055 * Math.pow(v, 1 / 2.4) - 0.055) * 255;
@@ -334,19 +350,18 @@ function measure(data, w, h, paper) {
   for (let i = 0, p = 0; i < n; i++, p += 4) {
     const mx = Math.max(data[p], data[p + 1], data[p + 2]);
     if (lum[i] > lumHi) { bright++; if (mx >= 250) clipped++; }
-    if (lum[i] < lumLo) { br += LIN[data[p]]; bg += LIN[data[p + 1]]; bb += LIN[data[p + 2]]; bn++; }
+    if (lum[i] < lumLo) { br += toLinear(data[p]); bg += toLinear(data[p + 1]); bb += toLinear(data[p + 2]); bn++; }
   }
   // A frame with enough pure black piles it onto the minimum until it *is* the
   // 0.5th percentile, and the strict less-than above matches nothing --
   // 082626201 is 1.7% lum 0, and the page refused it as "couldn't find a white
   // border" while checleaner.py ran it. Empty means lumLo is the minimum, so
   // this is checleaner.py's `lum <= lum.min()`. Only as a fallback, though, not
-  // Python's `<=` throughout: solveLevels re-measures an 8-bit scratch, where
-  // the corrected blacks tie in whole numbers, and a blanket <= drags the
-  // calibrated 2.2 down to 1.1 on an ordinary frame.
+  // Python's `<=` throughout: when this was calibrated a blanket <= dragged the
+  // 2.2 black down to 1.1 on an ordinary frame.
   if (!bn)
     for (let i = 0, p = 0; i < n; i++, p += 4)
-      if (lum[i] <= lumLo) { br += LIN[data[p]]; bg += LIN[data[p + 1]]; bb += LIN[data[p + 2]]; bn++; }
+      if (lum[i] <= lumLo) { br += toLinear(data[p]); bg += toLinear(data[p + 1]); bb += toLinear(data[p + 2]); bn++; }
 
   // white: bright, smooth, unclipped -- kept as indices so the mask can be
   // narrowed afterwards without rebuilding it
@@ -380,7 +395,7 @@ function measure(data, w, h, paper) {
   const chan = c => {
     const v = new Array(wi.length);
     for (let k = 0; k < wi.length; k++) v[k] = data[wi[k] * 4 + c];
-    return LIN[Math.round(medianOf(v))];
+    return toLinear(medianOf(v));
   };
   return {
     white: [chan(0), chan(1), chan(2)],
@@ -390,17 +405,26 @@ function measure(data, w, h, paper) {
 }
 
 /* Per-channel gain+offset in linear light, iterated because applying the
-   transform moves the very pixels the anchors were measured from. */
+   transform moves the very pixels the anchors were measured from.
+
+   Two things keep it from running away. It re-measures in floats: rounded to
+   bytes, the reading rarely gets inside the 0.4% tolerance. And it returns the
+   closest pass it saw, not the last one. The photo itself is bytes, so on some
+   the reading steps from one side of the tolerance to the other for ever, and
+   each extra nudge puts more of the border over the 250 clip until the white
+   reference falls through to something darker (022356313 came out at twice the
+   gain it needed). */
 function solveLevels(data, w, h, m0, paper) {
-  const wt = LIN[Math.round(WHITE_TARGET)], bt = LIN[Math.round(BLACK_TARGET)];
+  const wt = toLinear(WHITE_TARGET), bt = toLinear(BLACK_TARGET);
   let W = [wt, wt, wt], B = [bt, bt, bt], gain = [1, 1, 1], off = [0, 0, 0];
-  const scratch = new Uint8ClampedArray(data.length);
-  for (let it = 0; it < 5; it++) {
+  let best = null;
+  const scratch = new Float32Array(data.length);
+  for (let it = 0; it < 6; it++) {
     for (let c = 0; c < 3; c++) {
       gain[c] = (W[c] - B[c]) / (m0.white[c] - m0.black[c]);
       off[c]  = B[c] - gain[c] * m0.black[c];
     }
-    const lut = buildLUT(gain, off);
+    const lut = curves(gain, off);
     for (let p = 0; p < data.length; p += 4) {
       scratch[p]     = lut[0][data[p]];
       scratch[p + 1] = lut[1][data[p + 1]];
@@ -411,26 +435,27 @@ function solveLevels(data, w, h, m0, paper) {
     // taken somewhere else and never converges
     const got = measure(scratch, w, h, paper);
     if (!got) break;
-    let done = true;
+    let done = true, miss = 0;
     for (let c = 0; c < 3; c++) {
       const ew = wt / got.white[c], eb = bt - got.black[c];
       if (Math.abs(ew - 1) > 0.004 || Math.abs(eb) > 0.0004) done = false;
+      // both against their own tolerance, so neither end can hide the other
+      miss = Math.max(miss, Math.abs(ew - 1) / 0.004, Math.abs(eb) / 0.0004);
       W[c] *= ew; B[c] += eb;
     }
+    if (!best || miss < best.miss) best = { miss, gain: gain.slice(), off: off.slice() };
     if (done) break;
   }
-  return { gain, off };
+  return best ? { gain: best.gain, off: best.off } : { gain, off };
 }
 
 /* The whole colour transform is a scalar function per channel, so it collapses
    into three 256-entry lookup tables — which is what makes full resolution cheap. */
-function buildLUT(gain, off) {
-  const lut = [new Uint8ClampedArray(256), new Uint8ClampedArray(256), new Uint8ClampedArray(256)];
-  for (let c = 0; c < 3; c++)
-    for (let v = 0; v < 256; v++)
-      lut[c][v] = Math.round(toSRGB(shoulder(Math.max(0, LIN[v] * gain[c] + off[c]))));
-  return lut;
+function curves(gain, off) {
+  return gain.map((g, c) => Float32Array.from(LIN,
+    v => toSRGB(shoulder(Math.max(0, v * g + off[c])))));
 }
+const buildLUT = (gain, off) => curves(gain, off).map(t => Uint8ClampedArray.from(t, Math.round));
 
 /* ---------------------------------------------------------------- geometry */
 
@@ -582,49 +607,11 @@ function sheenFreeBox(label, raw, edge, w, h, blob) {
   return [x0, y0, x1, y1];
 }
 
-/* Find the card by its white paper frame.
-
-   The obvious approach — "everything that isn't desk" — is what the desktop
-   version uses, but it struggles here: a print's dark photo area is often as
-   dark and as warm as walnut, so the mask comes out as a hollow frame and any
-   bright patch of desk merges into it. The paper border is the more distinctive
-   feature: bright AND near-neutral, which desk never is. */
-function detectPrint(data, w, h) {
+/* The print-sized blobs of a paper mask, photo windows bridged, largest first. */
+function paperBlobs(mask, w, h) {
   const n = w * h;
-  const { L, A, B } = toLab(blurRGBA(data, w, h, 3), w, h);
-
-  const sample = [];
-  for (let i = 0; i < n; i += 7) sample.push(L[i]);
-  sample.sort((a, b) => a - b);
-  const hi = sample[Math.floor(0.99 * (sample.length - 1))];
-
-  const mask = new Uint8Array(n);
-  for (let i = 0; i < n; i++)
-    mask[i] = (L[i] > 0.62 * hi && Math.hypot(A[i] - 128, B[i] - 128) < 16) ? 1 : 0;
-  // The same test before the close bridges anything, plus the edge strength of
-  // the frame -- both only for sheenFreeBox(), which needs to see the paper as
-  // separate pieces and to judge how crisply each one ends.
-  const raw = open(mask, w, h, 4);
-  // Scharr magnitude on a *lightly* blurred 0-255 grey, deliberately not on the
-  // `L` above: that one is blurred hard enough to segment paper, which flattens
-  // exactly the edge crispness this has to measure — measured on it, sheen and
-  // card scored 53-281 with no gap between them.
-  const g0 = new Float32Array(n);
-  for (let i = 0; i < n; i++)
-    g0[i] = 0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2];
-  const gray = boxBlur(boxBlur(g0, w, h, 2, true), w, h, 2, false);
-  const edge = new Float32Array(n);
-  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
-    const i = y * w + x;
-    const gx = (gray[i - w + 1] + 3 * gray[i + 1] + gray[i + w + 1])
-             - (gray[i - w - 1] + 3 * gray[i - 1] + gray[i + w - 1]);
-    const gy = (gray[i + w - 1] + 3 * gray[i + w] + gray[i + w + 1])
-             - (gray[i - w - 1] + 3 * gray[i - w] + gray[i - w + 1]);
-    edge[i] = Math.hypot(gx, gy);
-  }
   // close wide enough to bridge the photo window, then open to shed highlights
   const cleaned = open(close(mask, w, h, 21), w, h, 8);
-
   const seen = new Uint8Array(n);
   const label = new Int32Array(n);          // 0 = background, else blob id (1-based)
   const stack = new Int32Array(n);
@@ -648,9 +635,170 @@ function detectPrint(data, w, h) {
     });
     if (count > 0.03 * n) blobs.push({ count, pts, id, bbox: [bx0, by0, bx1, by1] });
   }
+  blobs.sort((a, b) => b.count - a.count);
+  return { label, blobs };
+}
+
+/* A blob's own four corners as a (possibly keystoned) quad, or null.
+
+   A card shot at an angle is a trapezoid. minAreaRect can only draw a rectangle
+   round it, which reads too wide and leaves the crop its keystone, with desk
+   showing down the near edge. Null unless the fit really looks like one card
+   seen at an angle: four convex corners, opposite sides nearly equal, and the
+   quad filling its own bounding rectangle. Merged piles fail these comfortably.
+   Port of checleaner.py's _card_quad(). */
+function cardQuad(ring) {
+  if (ring.length < 4) return null;
+  // approxPoly() always keeps the ring's first point, so start it on a real
+  // corner: the far end of a far end is one.
+  let at = 0;
+  for (let k = 0; k < 3; k++) {
+    let best = -1, far = at;
+    for (let i = 0; i < ring.length; i++) {
+      const d = (ring[i][0] - ring[at][0]) ** 2 + (ring[i][1] - ring[at][1]) ** 2;
+      if (d > best) { best = d; far = i; }
+    }
+    at = far;
+  }
+  const from = ring.slice(at).concat(ring.slice(0, at));
+  const dist = (p, q) => Math.hypot(q[0] - p[0], q[1] - p[1]);
+  const peri = from.reduce((t, p, i) => t + dist(p, from[(i + 1) % from.length]), 0);
+  let quad = null;
+  for (let k = 0; k < 48 && !quad; k++) {      // loosen until it simplifies to 4 corners
+    const ap = approxPoly(from, (0.005 + 0.002 * k) * peri);
+    if (ap.length === 4) quad = ap;
+  }
+  if (!quad || convexHull(quad.flat()).length !== 4) return null;
+
+  const mx = (quad[0][0] + quad[1][0] + quad[2][0] + quad[3][0]) / 4;
+  const my = (quad[0][1] + quad[1][1] + quad[2][1] + quad[3][1]) / 4;
+  const ang = p => Math.atan2(p[1] - my, p[0] - mx);
+  quad.sort((a, b) => ang(a) - ang(b));
+  const e = quad.map((p, i) => dist(p, quad[(i + 1) % 4]));
+  if (Math.min(...e) < 1) return null;
+  const even = (a, b) => Math.min(a, b) / Math.max(a, b) >= CARD_OPP_MIN;
+  if (!even(e[0], e[2]) || !even(e[1], e[3])) return null;
+  if (polyArea(quad) < CARD_AREA_MIN * minAreaRect(convexHull(quad.flat())).area) return null;
+  const a = e[0] + e[2], b = e[1] + e[3];
+  return a >= b ? { quad, aspect: a / b }                      // long edge first
+                : { quad: [...quad.slice(1), quad[0]], aspect: b / a };
+}
+
+/* One blob measured as a card, from its traced outline: the four corners when
+   they look like one card, else the rectangle round it. `rectAspect` is always
+   the rectangle's, which is what the near-miss band was calibrated on. */
+function cardFit(ring) {
+  if (ring.length < 3) return null;
+  const hull = convexHull(ring.flat());
+  const area = hull.length >= 3 ? polyArea(hull) : 0;
+  if (!area) return null;
+  const rect = minAreaRect(hull), cq = cardQuad(ring);
+  return { quad: cq ? cq.quad : rect.quad, aspect: cq ? cq.aspect : rect.aspect,
+           rectAspect: rect.aspect, cornered: !!cq,
+           fill: area / rect.area, solidity: polyArea(ring) / area };
+}
+
+/* Is this fit confidently one card? Shape only. Port of single_gate(). */
+function singleGate(d) {
+  return !!d && d.aspect >= ASPECT_LO && d.aspect <= ASPECT_HI && d.fill >= MIN_FILL
+      && d.solidity >= (d.cornered ? CARD_SOLIDITY_MIN : MIN_SOLIDITY);
+}
+
+/* The one card left when only paper near the frame's own white counts, or null
+   if what that leaves, or what it discards, looks wrong.
+
+   For sheen that runs into the card with grain as crisp as an edge, and for a
+   pale desk that fills the frame: sheenFreeBox() can part neither, but both are
+   dimmer than the card. Never a first look. A print in poorer light than its
+   neighbours drops out exactly as desk does, so a card has to be left with its
+   four corners, and what was dropped has to be dim and hold no photo window.
+   Port of checleaner.py's _paper_only_detection(). */
+function paperOnlyFit(bright, neutral, raw, paper, w, h) {
+  const n = w * h, strict = new Uint8Array(n);
+  for (let i = 0; i < n; i++) strict[i] = bright[i] > PAPER_STRICT && neutral[i] ? 1 : 0;
+  const { label, blobs } = paperBlobs(open(strict, w, h, 4), w, h);
+  if (!blobs.length) return null;
+  const { id, bbox } = blobs[0];
+  const fit = cardFit(pairsOf(traceContour(i => label[i] === id, w, h, bbox)));
+  if (!fit || !fit.cornered) return null;
+
+  const inQuad = new Uint8Array(n), q = fit.quad;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let pos = 0, neg = 0;
+    for (let k = 0; k < 4; k++) {
+      const a = q[k], b = q[(k + 1) % 4];
+      const c = (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]);
+      if (c > 0) pos++; else if (c < 0) neg++;
+    }
+    if (!pos || !neg) inQuad[y * w + x] = 1;
+  }
+  const card = morph(inQuad, w, h, 4, "d");                    // and its soft rim
+  let total = 0, cut = 0;
+  const dropped = [];
+  for (let i = 0; i < n; i++) if (paper[i]) {
+    total++;
+    if (card[i]) continue;
+    cut++;
+    if (raw[i]) dropped.push(bright[i]);
+  }
+  if (cut < DESK_CUT_MIN * total || !dropped.length || medianOf(dropped) >= DESK_DIM) return null;
+  // judged before the close, which fills a window in as readily as a gap
+  let x0 = w, y0 = h, x1 = -1, y1 = -1;
+  const kept = new Int32Array(n);
+  for (let i = 0; i < n; i++) if (raw[i] || card[i]) {
+    const x = i % w, y = (i / w) | 0;
+    kept[i] = 1;
+    if (x < x0) x0 = x; if (x > x1) x1 = x;
+    if (y < y0) y0 = y; if (y > y1) y1 = y;
+  }
+  return countWindows(kept, w, 1, [x0, y0, x1, y1]).windows ? null : fit;
+}
+
+/* Find the card by its white paper frame.
+
+   The obvious approach — "everything that isn't desk" — is what the desktop
+   version uses, but it struggles here: a print's dark photo area is often as
+   dark and as warm as walnut, so the mask comes out as a hollow frame and any
+   bright patch of desk merges into it. The paper border is the more distinctive
+   feature: bright AND near-neutral, which desk never is. */
+function detectPrint(data, w, h) {
+  const n = w * h;
+  const { L, A, B } = toLab(blurRGBA(data, w, h, 3), w, h);
+
+  const sample = [];
+  for (let i = 0; i < n; i += 7) sample.push(L[i]);
+  sample.sort((a, b) => a - b);
+  const hi = sample[Math.floor(0.99 * (sample.length - 1))];
+
+  const mask = new Uint8Array(n), neutral = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    neutral[i] = Math.hypot(A[i] - 128, B[i] - 128) < 16 ? 1 : 0;
+    mask[i] = L[i] > 0.62 * hi && neutral[i];
+  }
+  // The same test before the close bridges anything, plus the edge strength of
+  // the frame -- both only for sheenFreeBox(), which needs to see the paper as
+  // separate pieces and to judge how crisply each one ends.
+  const raw = open(mask, w, h, 4);
+  // Scharr magnitude on a *lightly* blurred 0-255 grey, deliberately not on the
+  // `L` above: that one is blurred hard enough to segment paper, which flattens
+  // exactly the edge crispness this has to measure — measured on it, sheen and
+  // card scored 53-281 with no gap between them.
+  const g0 = new Float32Array(n);
+  for (let i = 0; i < n; i++)
+    g0[i] = 0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2];
+  const gray = boxBlur(boxBlur(g0, w, h, 2, true), w, h, 2, false);
+  const edge = new Float32Array(n);
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+    const i = y * w + x;
+    const gx = (gray[i - w + 1] + 3 * gray[i + 1] + gray[i + w + 1])
+             - (gray[i - w - 1] + 3 * gray[i - 1] + gray[i + w - 1]);
+    const gy = (gray[i + w - 1] + 3 * gray[i + w] + gray[i + w + 1])
+             - (gray[i - w - 1] + 3 * gray[i - w] + gray[i - w + 1]);
+    edge[i] = Math.hypot(gx, gy);
+  }
+  const { label, blobs } = paperBlobs(mask, w, h);
   if (!blobs.length) return { quad: null, blobs: 0, all: [], windows: 0, paper: null };
 
-  blobs.sort((a, b) => b.count - a.count);
   // Cut off any desk sheen the close welded onto a blob — but only for the
   // outlines align() crops from, never for the single-vs-multi decision below.
   // Python scopes it the same way (detect_all_prints, not detect_print): the
@@ -690,10 +838,7 @@ function detectPrint(data, w, h) {
   const biggest = Math.max(...all.map(d => d.area));
   const cards = all.filter(d => d.area >= 0.25 * biggest || d.fill >= PRINT_FILL);
   if (cards.length) all = cards;
-  const hull = convexHull(blobs[0].pts);
-  const rect = minAreaRect(hull);
   const { windows } = countWindows(label, w, blobs[0].id, blobs[0].bbox);
-  const hullArea = polyArea(hull);
   // fill measured on the hull, so a frame with an unfilled middle still scores 1.
   // solidity is the traced outer boundary's own area over its hull's -- the
   // literal cv2.contourArea(contour) / cv2.contourArea(hull) checleaner.py uses.
@@ -741,23 +886,17 @@ function detectPrint(data, w, h) {
       const x = i % w, y = (i / w) | 0;
       return x >= gx0 && x <= gx1 && y >= gy0 && y <= gy1;
     };
-    const tring = pairsOf(traceContour(insideBox, w, h,
-                                       [gx0, gy0, Math.min(gx1, w - 1), Math.min(gy1, h - 1)]));
-    if (tring.length >= 3) {
-      const thull = convexHull(tring.flat()), rc = minAreaRect(thull);
-      const ha = polyArea(thull), ca = polyArea(tring);
-      if (ha > 0 && rc.area > 0)
-        sheenFree = { quad: rc.quad, aspect: rc.aspect, fill: ha / rc.area,
-                      solidity: ca / ha, blobs: nBlobs,
-                      windows: countWindows(label, w, blobs[0].id, box0).windows };
-    }
+    const cut = cardFit(pairsOf(traceContour(insideBox, w, h,
+                                [gx0, gy0, Math.min(gx1, w - 1), Math.min(gy1, h - 1)])));
+    if (cut) sheenFree = { ...cut, blobs: nBlobs,
+                           windows: countWindows(label, w, blobs[0].id, box0).windows };
   }
 
-  const ring = rings[0], ringHull = convexHull(ring.flat());
-  const solidity = ringHull.length >= 3 && polyArea(ringHull) > 0
-                 ? polyArea(ring) / polyArea(ringHull) : 1;
-  return { quad: rect.quad, aspect: rect.aspect, fill: hullArea / rect.area,
-           solidity, blobs: nBlobs, all, windows, paper, sheenFree };
+  // Only ever asked for once everything above has failed, so it is a function:
+  // it costs a second segmentation, which most photos never need.
+  const paperOnly = () => paperOnlyFit(L.map(v => v / hi), neutral, raw, paper, w, h);
+
+  return { ...cardFit(rings[0]), blobs: nBlobs, all, windows, paper, sheenFree, paperOnly };
 }
 
 /* How many photo windows a paper blob encloses -- port of
@@ -1123,19 +1262,39 @@ function residualDesk(img, w, h, skip = 4) {
 /* Which way is up. An instax mini's photo window sits off-centre along the long
    axis, so locating it says which end carries the wide signature border. Found
    by its EDGES, not its brightness: brightness fails both on the signature (dark
-   ink inside the border) and on prints whose own content is pale. */
+   ink inside the border) and on prints whose own content is pale.
+
+   Each row scores its 20th-percentile gradient, not its total. The border runs
+   the full width of the print, so nearly every column has to show an edge; a
+   total can be won by one strong edge inside the picture, like dark clothes
+   against a pale wall, and turned 022950306 upside down. Port of orient(). */
 function orientation(img, w, h) {
-  const prof = new Float64Array(h);
-  const x0 = Math.round(0.2 * w), x1 = Math.round(0.8 * w);
-  for (let y = 1; y < h - 1; y++) {
+  const x0 = Math.floor(0.2 * w), x1 = Math.floor(0.8 * w), bw = x1 - x0 + 2;
+  // grey, over the middle of the print plus the column either side Scharr needs
+  const g = new Float32Array(bw * h), t = new Float32Array(bw * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < bw; x++) {
+    const p = (y * w + x + x0 - 1) * 4;
+    g[y * bw + x] = 0.299 * img.data[p] + 0.587 * img.data[p + 1] + 0.114 * img.data[p + 2];
+  }
+  // the 5x5 Gaussian, [1 4 6 4 1] / 16 each way
+  const K = [1, 4, 6, 4, 1], at = (v, hi) => v < 0 ? 0 : v > hi ? hi : v;
+  for (let y = 0; y < h; y++) for (let x = 0; x < bw; x++) {
     let s = 0;
-    for (let x = x0; x < x1; x += 2) {
-      const a = (( y - 1) * w + x) * 4, b = ((y + 1) * w + x) * 4;
-      const ga = (img.data[a] + img.data[a + 1] + img.data[a + 2]);
-      const gb = (img.data[b] + img.data[b + 1] + img.data[b + 2]);
-      s += Math.abs(gb - ga);
-    }
-    prof[y] = s;
+    for (let k = -2; k <= 2; k++) s += K[k + 2] * g[y * bw + at(x + k, bw - 1)];
+    t[y * bw + x] = s / 16;
+  }
+  for (let y = 0; y < h; y++) for (let x = 0; x < bw; x++) {
+    let s = 0;
+    for (let k = -2; k <= 2; k++) s += K[k + 2] * t[at(y + k, h - 1) * bw + x];
+    g[y * bw + x] = s / 16;
+  }
+  const prof = new Float64Array(h), line = new Float32Array(bw - 2);
+  for (let y = 1; y < h - 1; y++) {
+    const a = (y - 1) * bw, b = (y + 1) * bw;
+    for (let x = 1; x < bw - 1; x++)
+      line[x - 1] = Math.abs(3 * (g[b + x - 1] - g[a + x - 1]) + 10 * (g[b + x] - g[a + x])
+                           + 3 * (g[b + x + 1] - g[a + x + 1]));
+    prof[y] = line.sort()[Math.floor(0.2 * (line.length - 1))];
   }
   const m = Math.round(0.03 * h);
   for (let y = 0; y < m; y++) { prof[y] = 0; prof[h - 1 - y] = 0; }
@@ -1759,12 +1918,8 @@ async function process(file) {
   const gmax = Math.max(...gain), gmin = Math.min(...gain);
   if (gmax > 2.2 || gmin < 1 / 2.2) flags.push(`strong correction (gain ${gain.map(v => v.toFixed(2)).join(", ")})`);
 
-  // Shape only. Kept as one function so the rescue below can reuse it, the way
-  // checleaner.py's single_gate() is shared by run() and tools/detect.py.
-  const shapeOk = d => d && d.quad && d.aspect >= 1.53 && d.aspect <= 1.65
-                    && d.fill >= 0.93 && d.solidity >= 0.97;
   let fit = det;
-  let isSingle = det.quad && det.blobs === 1 && shapeOk(det);
+  let isSingle = !!det.quad && det.blobs === 1 && singleGate(det);
   // Desk glare welded onto a card by the segmentation close pulls the fitted
   // rectangle out over desk -- one real photo reads aspect 1.434, fill 0.850
   // against 1.58 / 0.99 once cut. So the sheen-free reading gets one try, and
@@ -1772,11 +1927,19 @@ async function process(file) {
   // and failed on fill or solidity failed because its outline is ragged, which
   // is what a pile of prints looks like from outside. Port of single_fit().
   if (!isSingle && det.quad && det.blobs === 1 && det.sheenFree
-      && !(det.aspect >= 1.53 && det.aspect <= 1.65) && shapeOk(det.sheenFree)) {
+      && !(det.aspect >= ASPECT_LO && det.aspect <= ASPECT_HI) && singleGate(det.sheenFree)) {
     isSingle = true;
     fit = det.sheenFree;
   }
-  let nearMiss = det.quad && det.blobs === 1 && det.aspect >= 1.40 && det.aspect <= 1.90;
+  // and last, only the brightest paper, held to its own guards instead
+  let brightest = null;
+  if (!isSingle && det.quad && det.blobs === 1 && det.windows < MULTI_WINDOWS
+      && singleGate(brightest = det.paperOnly())) {
+    isSingle = true;
+    fit = brightest;
+  }
+  // on the rectangle's own aspect, which is what this band was calibrated on
+  let nearMiss = !!det.quad && det.blobs === 1 && det.rectAspect >= 1.40 && det.rectAspect <= 1.90;
   // A blob enclosing many photo windows can't be one card, even if its outline
   // alone passes the tight test outright -- a tidy row of prints can (see
   // countWindows() and checleaner.py's count_windows()). Only the high side is
@@ -1788,12 +1951,15 @@ async function process(file) {
   // aren't the raw blob's -- webdetect.py reads these back
   let out, info = { aspect: fit.aspect, fill: fit.fill, solidity: fit.solidity,
                     blobs: det.blobs, windows: det.windows,
-                    glareTrimmed: fit !== det,
+                    glareTrimmed: fit === det.sheenFree, paperOnly: fit === brightest,
+                    cornered: !!fit.cornered,
                     // the trimmed reading itself, so a sweep can calibrate the
                     // rescue rather than only see which side of it a file fell
                     sheenFree: det.sheenFree && { aspect: det.sheenFree.aspect,
                       fill: det.sheenFree.fill, solidity: det.sheenFree.solidity,
                       windows: det.sheenFree.windows } };
+
+  info.nearMiss = !isSingle && nearMiss;
 
   if (isSingle) {
     setStatus("straightening and cropping…");
@@ -1855,15 +2021,6 @@ async function process(file) {
     out = fd;
     info.cropped = false;
 
-    // A near-miss (one roughly card-shaped blob failing the tight test, and not
-    // overruled by the window backstop above) is a bad single-card fit worth a
-    // human look -- but it is still levelled and cropped like any other
-    // multi-print shot. Nothing here can tell a badly-fitted single card from
-    // several prints overlapped into a card-shaped pile, and in practice it is
-    // almost always the latter, so leaving it whole withheld the crop it
-    // deserved. A wrong guess costs a levelled frame around one card, not a
-    // mangled one, and the note below still asks for the look.
-    if (nearMiss) flags.push(`couldn't fit one card (aspect ${det.aspect.toFixed(2)}) — check it`);
     // Decided before alignment and folded into its warp, exactly as
     // checleaner.py does it. Returns 0 -- leave the frame alone -- whenever the
     // detector can't be had, which is the whole of the file:// case.
@@ -1894,6 +2051,12 @@ async function process(file) {
       out = turned;
       info.reorient = turn * 90;
     }
+    // A near-miss is a bad single-card fit or, far more often, several prints
+    // overlapped into a card shape. Levelled and cropped it is a good result
+    // either way, so it only needs a look when it had to be left whole. Same
+    // rule as checleaner.py's _level_multi().
+    if (nearMiss && !aligned)
+      flags.push(`left whole, couldn't fit one card (aspect ${det.aspect.toFixed(2)}) — check it`);
   }
 
   return { out, flags, info, m0, gain };

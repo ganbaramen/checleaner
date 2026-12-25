@@ -46,12 +46,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from PIL import Image
 
-from checleaner import measure, to_srgb, ASPECT, build_parser
+from checleaner import measure, orient, to_srgb, ASPECT, build_parser
 from _harness import skip, Skip, run_tests
 from test_pipeline import (_photo, REAL_REORIENT, REAL_UPRIGHT,
                            make_single, make_single_with_glare,
                            make_single_crushed_black,
                            make_single_with_welded_glare, make_card_on_pale_desk,
+                           make_single_on_shiny_wood, make_pair_one_in_shade,
                            make_row, make_signed_row, make_staggered_pile, make_grid,
                            make_flush_grid, add_glare)
 
@@ -70,6 +71,50 @@ except ImportError:                                    # dev-only dependency
     drive_page = None
 
 
+def make_keystoned(frame_w=1200):
+    """The plain card seen at an angle, its far end 2.5% narrower than its near one.
+    Much past that CARD_OPP_MIN stops believing it is one card."""
+    img = make_single(frame_w)
+    h, w = img.shape[:2]
+    src = np.float32([[0, 0], [w, 0], [w, h], [0, h]])
+    dx = w * 0.02
+    dst = np.float32([[dx, 0], [w - dx, 0], [w, h], [0, h]])
+    return cv2.warpPerspective(img, cv2.getPerspectiveTransform(src, dst), (w, h),
+                               borderMode=cv2.BORDER_REPLICATE)
+
+
+def make_single_busy_picture(frame_w=1200):
+    """A pale picture with dark clothes across the middle of its lower half. The
+    clothes' edge is far stronger than the picture's own but covers only part of
+    the width, which is what stood 022950306 on its head."""
+    img = make_single(frame_w).astype(np.float32)
+    h, w = img.shape[:2]
+    card_h = int(h * 0.62)
+    card_w = int(card_h / ASPECT)
+    y0, x0 = (h - card_h) // 2, (w - card_w) // 2
+    top, bottom = y0 + int(card_h * 0.05), y0 + card_h - int(card_h * 0.16)
+    img[top:bottom, x0 + int(card_w * 0.06):x0 + card_w - int(card_w * 0.06)] = (190, 192, 196)
+    img[y0 + int(card_h * 0.40):bottom,
+        x0 + int(card_w * 0.25):x0 + int(card_w * 0.70)] = (14, 15, 17)
+    return img.astype(np.uint8)
+
+
+def grainy(img):
+    """The same frame with a little sensor noise. Paper that is one flat value *is*
+    its own 80th percentile, so nothing in it is brighter than that and there is no
+    white to measure."""
+    noise = np.random.default_rng(4).normal(0, 2, img.shape)
+    return np.clip(img + noise, 0, 255).astype(np.uint8)
+
+
+def make_grid_against_the_edge():
+    """The grid cut off flush with its top row, so every crop is lopsided and the
+    page has to leave the photo whole."""
+    img = make_grid()
+    rows = np.where((img.min(axis=2) > 180).mean(axis=1) > 0.05)[0]
+    return img[rows[0] + 2:]
+
+
 # One frame each, named by what it is testing. `make_row` sizes its cards off
 # the frame *height*, so two is as many as fit -- three would run off the edge.
 WEB_FIXTURES = {
@@ -79,12 +124,19 @@ WEB_FIXTURES = {
     "crushed_black":     lambda: make_single_crushed_black(),
     "welded_glare":      lambda: make_single_with_welded_glare(),
     "pale_desk":         lambda: make_card_on_pale_desk()[0],
+    "keystoned":         lambda: make_keystoned(),
+    "busy_picture":      lambda: make_single_busy_picture(),
+    "shiny_wood":        lambda: grainy(make_single_on_shiny_wood()),
+    "shade_pair":        lambda: grainy(make_pair_one_in_shade()),
+    "blank_pair":        lambda: grainy(make_pair_one_in_shade(light=1.0, picture=False,
+                                                             glare=60)),
     "row2":              lambda: make_row(cols=2),
     "row2_glare":        lambda: add_glare(make_row(cols=2)),
     "signed_row":        lambda: make_signed_row(),
     "staggered_pile":    lambda: make_staggered_pile(),
     "grid":              lambda: make_grid(),
     "flush_grid":        lambda: make_flush_grid(),
+    "edge_grid":         lambda: make_grid_against_the_edge(),
 }
 
 _RESULTS = {}
@@ -203,12 +255,18 @@ WEB_KINDS = {
     "crushed_black":     "single",          # was no-blob: no black point at all
     "welded_glare":      "single",          # glare welded on, trimmed off
     "pale_desk":         "single?",         # see test_pale_desk_is_not_croppable
+    "keystoned":         "single",
+    "busy_picture":      "single",
+    "shiny_wood":        "single",          # only the brightest-paper look finds it
+    "shade_pair":        "multi-aligned",
+    "blank_pair":        "multi-aligned",
     "row2":              "multi-aligned",
     "row2_glare":        "multi-aligned",
     "signed_row":        "multi-aligned",
     "staggered_pile":    "multi-aligned",
     "grid":              "single?",
     "flush_grid":        "multi-aligned",    # shape says card; only windows disagree
+    "edge_grid":         "single?",
 }
 
 
@@ -230,7 +288,7 @@ def test_web_never_warps_several_prints_into_one_card():
     version of this test that read the verdict.
     """
     for name in ("row2", "row2_glare", "signed_row", "staggered_pile", "grid",
-                 "flush_grid"):
+                 "flush_grid", "shade_pair", "blank_pair"):
         r = row(name)
         assert r["kind"] != "single", f"{name} was cropped as one card"
         assert r["size"] != f"{OUT_W}x{OUT_H}", \
@@ -366,6 +424,31 @@ def test_web_orientation_puts_the_wide_border_at_the_bottom():
             f"{name}: bands {top:.3f}/{bottom:.3f}, want about 0.05/0.16"
 
 
+def test_web_a_strong_edge_inside_the_picture_does_not_flip_the_crop():
+    top, bottom = border_bands(output("busy_picture"))
+    # its pale picture segments as paper, so the bands run to the dark clothes: the
+    # crop is the right way up when they reach nearer the bottom than the top
+    assert top > bottom, f"bands {top:.3f}/{bottom:.3f} -- upside down"
+
+
+def test_web_an_angled_card_is_cropped_to_its_corners():
+    """Cropped by its own corners, a keystoned card comes out square: the picture's
+    sides run straight down. Cropped by a rectangle round it, it stays a trapezoid,
+    and either desk shows at the narrow end or the trim eats border to hide it."""
+    rgb = output("keystoned").astype(np.float32)
+    h, w = rgb.shape[:2]
+
+    def side(y, flip):                    # where the picture starts, in from one edge
+        line = rgb[int(y * h) - 5:int(y * h) + 5].mean(axis=(0, 2))
+        line = line[::-1] if flip else line
+        return int(np.argmax(line[w // 50:] < 160)) + w // 50
+
+    for flip in (False, True):
+        top, bottom = side(0.10, flip), side(0.80, flip)
+        assert abs(top - bottom) < 0.004 * w, \
+            f"picture's side slants {abs(top - bottom)} px of {w}: keystone left in"
+
+
 def test_web_a_glare_blob_leaves_the_crop_untouched():
     """A patch of desk glare that segments as its own blob must be filtered out
     before it can reach the crop, so the result is the *same picture* as the
@@ -381,6 +464,42 @@ def test_web_a_glare_blob_leaves_the_crop_untouched():
 
 # --------------------------------------------------------------------- colour
 
+def white_slack(name):
+    """How far a fixture's white may land from 238.8. Two get more. The solve itself
+    ends on 238.8 for both, but read back off the saved frame checleaner.py's own
+    output is as far out: 241 on the pale desk, 237 on the edge grid."""
+    return 3.0 if name in ("pale_desk", "edge_grid") else 1.6
+
+
+def test_web_level_solve_keeps_its_closest_pass():
+    """On some photos the solve never settles, and keeps pushing a border that is
+    already right until it crosses the 250 clip and the reading falls through to
+    something darker. Returning the last pass gave 022356313 twice the gain it
+    needed. No synthetic frame drifts like that, so the page's solve is handed the
+    drift as a script of readings, the first of them nearly right."""
+    if drive_page is None:
+        skip("Playwright not installed")
+    from playwright.sync_api import sync_playwright
+    from tools.webdetect import PAGE
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        page.goto(f"file://{PAGE}")
+        gain = page.evaluate("""() => {
+          const at = v => [v, v, v].map(toLinear), black = at(BLACK_TARGET);
+          const script = [237.2, 236, 224, 187, 187, 187], real = measure;
+          let k = 0;
+          measure = () => ({ white: at(script[k++]), black, clipped: 0 });
+          const { gain } = solveLevels(new Uint8ClampedArray(16), 2, 2,
+                                       { white: at(200), black: at(4) }, null);
+          measure = real;
+          return [gain[0], (toLinear(WHITE_TARGET) - black[0]) / (toLinear(200) - toLinear(4))];
+        }""")
+        browser.close()
+    assert abs(gain[0] / gain[1] - 1) < 1e-6, \
+        f"gain {gain[0]:.3f}, want the closest pass's {gain[1]:.3f}"
+
+
 def test_web_output_hits_the_colour_targets():
     """White 238.8, black 2.2 -- the library-wide anchors, measured on the
     frames the app itself produced. These are what make a photo corrected on the
@@ -393,9 +512,12 @@ def test_web_output_hits_the_colour_targets():
     and the reading is real.
     """
     for name in WEB_KINDS:
+        if name == "shiny_wood":
+            continue      # its flat sheen is the smoothest bright patch in the frame,
+                          # so both implementations read white off it: geometry only
         m = measure(output(name))
         white = to_srgb(m.white)
-        assert np.all(np.abs(white - 238.8) < 1.6), \
+        assert np.all(np.abs(white - 238.8) < white_slack(name)), \
             f"{name}: white landed {np.round(white, 1).tolist()}, want 238.8"
     for name in ("single", "single_upsidedown", "single_glare", "welded_glare"):
         black = to_srgb(measure(output(name)).black)
@@ -427,7 +549,7 @@ def test_web_a_pale_background_does_not_drag_the_white_anchor():
     the two gains directly, for the confinement itself.
     """
     white = to_srgb(measure(output("pale_desk")).white)
-    assert np.all(np.abs(white - 238.8) < 1.6), \
+    assert np.all(np.abs(white - 238.8) < white_slack("pale_desk")), \
         f"pale desk pulled white to {np.round(white, 1).tolist()}"
 
 
@@ -442,6 +564,49 @@ def test_web_glare_rescue_fires_only_where_it_should():
     for name in ("single", "single_glare", "row2", "signed_row", "grid",
                  "staggered_pile"):
         assert row(name)["glare"] != "trimmed", f"{name}: glare rescue fired"
+
+
+def test_web_glare_running_into_a_card_is_told_apart_by_being_dimmer():
+    """The sheen trim can't part glare that touches the card, so the last look
+    does, by brightness. That it must not crop to the best-lit print of a pair is
+    test_web_never_warps_several_prints_into_one_card's job."""
+    assert row("shiny_wood")["glare"] == "brightest"
+    for name in WEB_KINDS:
+        if name != "shiny_wood":
+            assert row(name)["glare"] != "brightest", f"{name}: brightest-paper look fired"
+
+
+def test_web_a_levelled_near_miss_is_not_warned_about():
+    """It only needs a look when nothing could be done with it. Warned about every
+    time, the note was on 23 of 288 photos and wrong on 20."""
+    for name in ("grid", "pale_desk"):
+        assert row(name)["kind"] == "single?"
+        assert "fit one card" not in row(name)["flags"], f"{name}: {row(name)['flags']}"
+    left = row("edge_grid")
+    assert left["kind"] == "single?" and left["crop"] == "-", f"fixture was cropped: {left}"
+    assert "fit one card" in left["flags"], "left whole without saying so"
+
+
+def test_web_real_photos_match_the_desktop():
+    """The photos that showed each gap: two cards on shiny or pale desk, one that
+    came out upside down, one at twice the brightness."""
+    folder = os.path.join(REPO, "chekis", "main")
+    stamps = ("161418878", "154128792", "022950306", "022356313")
+    paths = [_photo(folder, s) for s in stamps] if os.path.isdir(folder) else [None]
+    if any(p is None for p in paths):
+        skip("reference photos not present (photos are gitignored)")
+    if drive_page is None:
+        skip("Playwright not installed")
+    out = tempfile.mkdtemp(prefix="checleaner-web-")
+    rows, errs = drive_page(paths, save=out, quiet=True)
+    assert not errs, "page errors: " + "; ".join(errs)
+    for stamp, r in zip(stamps, rows):
+        assert r["kind"] == "single", f"{stamp}: {r['kind']}"
+    gain = [float(v) for v in rows[3]["gain"].split(",")]
+    assert max(gain) < 1.8, f"022356313: gain ran away to {gain}"
+    crop = os.path.join(out, os.path.splitext(os.path.basename(paths[2]))[0] + ".jpg")
+    bgr = cv2.imread(crop)
+    assert np.array_equal(orient(bgr)[0], bgr), "022950306: upside down"
 
 
 def test_web_a_stray_glare_blob_does_not_drag_an_aligned_crop():

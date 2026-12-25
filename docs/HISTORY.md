@@ -2149,6 +2149,32 @@ sweep over 340 photos turned up a third, `154128792`, a lone card on a pale desk
 been passing as a multi-print photo since November (1.590 / 0.992). No other verdict or
 crop corner changed. `docs/PIPELINE.md` § 3.
 
+## 2026-12-26 — The phone app brought level with `checleaner.py`
+
+All 288 photos through both. Single-or-not agreed on 282 before and 284 after, and the
+app still crops nothing the script wouldn't. What changed in the app:
+
+- **Four-corner fit** (`cardQuad()`), so a card shot at an angle comes out square, with
+  the 0.95 solidity floor it earns and the script's 1.64 aspect ceiling (was 1.65).
+- **Brightest-paper look** (`paperOnlyFit()`): `161418878` and `154128792` now crop.
+- **Orientation** by the 20th percentile across each row, not the total, which had
+  `022950306` upside down. The script made that change in August.
+- **The level solve** returns its closest pass. `022356313` came out at gain 3.14 where
+  the script used 1.56, and now matches at 1.56.
+- **"Couldn't fit one card"** only when the photo was left whole: 23 warnings down to 4,
+  against the script's 3.
+
+Still different, on purpose or not worth chasing:
+
+- `073350228`, `033323480` and `054751704` are levelled, not cropped (the window count,
+  § 3), and so is `154304657`, whose marker writing breaks the app's mask.
+- Content turns differ on two, and the app is right on both: the script turns
+  `073543821` sideways and leaves `042617277` on its side.
+- Seven group photos are framed differently or left whole by one side only.
+- On `145802658`, `145119616`, `000017270` and `022602705` the gain differs by 5–15 %.
+  There it is the *script* that creeps: the border it first measured ends at 244–253
+  instead of 238.8, the app's at 239–244.
+
 ## Known unfixable, so nobody re-litigates them
 
 - **Blown white references.** Where the paper is already clipped in the original

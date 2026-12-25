@@ -84,6 +84,13 @@ Then iterate. Applying the transform moves the very pixels the anchors were
 measured from, so re-measure the corrected frame and nudge the working targets
 until white is within 0.4% and black within 0.0004 (linear). Usually 1–3 passes.
 
+Some photos never settle: the source is bytes, so the reading steps over the
+tolerance, and each extra nudge puts more of the border past the 250 clip that the
+measurement excludes. The app keeps the **closest pass it saw** rather than the last.
+It has to: its readings are coarser, and `022356313` ran away to twice the gain it
+needed. `checleaner.py` still keeps the last, and on `145802658` creeps to 2.06 red
+gain where its third pass had been the closest.
+
 Highlights get a **soft shoulder** (`tanh` above a knee at 0.90 linear) instead of
 hard clipping. Without it, brightening a border turns paper texture into a flat
 white slab.
@@ -252,7 +259,11 @@ picture. Sweeping 340 photos it promotes those three and moves nothing else, and
 `PAPER_STRICT` from 0.70 to 0.85 gives the same three. It is exempt from the aspect rule
 above because it is not a box trimmed off a blob: `153435918` gets nothing from it.
 
-Python only so far. The app crops `161437602` by itself and flags `161418878`.
+Ported to `checleaner.html` as `paperOnlyFit()`, with the same three constants. They
+are ratios of the frame's own white, so they don't depend on the decoder, and the
+sweep in `docs/HISTORY.md` (2026-12-26) bears that out. The app needs it for two of
+the three. On `161437602` its sheen trim gets there first (aspect 1.549), at the cost
+of a hairline of desk down the left edge that the script's crop doesn't have.
 
 The *sheen-free* rescue is ported: `detectPrint()` returns a `sheenFree` reading of the
 largest blob, re-traced clipped to the box so its solidity is measured on what
@@ -317,6 +328,9 @@ raggeder, and two real ones measured 0.957 and 0.962. The relaxation is
 deliberately small — the overlapping 2-print blob it has to keep out measured
 0.916, and that blob *does* pass the corner test, so the corner fit alone is not
 enough to admit a card.
+
+Ported to `checleaner.html` (`cardQuad()`, `cardFit()`), with the same limits and the
+same solidity relaxation, on the app's own contour tracer.
 
 If the fit fails and the aspect is *far* out of range, that is an ordinary
 multi-print photo — balance it, no flag. A near-miss (aspect 1.40–1.90, i.e.
@@ -892,7 +906,7 @@ caught both genuine problems. What changed is *when* it fires: a near-miss that
 `align_multi()` levelled and cropped is a good multi-print result whether or not
 the card guess was right (11 of them, all fine), while a near-miss **left whole**
 has had no geometry applied at all — so if it really was one card badly fitted,
-nothing downstream recovers it. `kind` still records `single?` either way, and
+nothing downstream recovers it. The app warns by the same rule. `kind` still records `single?` either way, and
 `aspect`/`fill`/`solidity` are now written to `report.csv` for near-misses
 instead of only appearing inside the flag text.
 
