@@ -103,6 +103,16 @@ SHEEN_MIN_AREA = 0.002
 # How much of the blob's bounding box must survive the sheen test for its answer
 # to be believed at all. See _sheen_free_bbox.
 SHEEN_KEEP_MIN = 0.40
+# The second look at a photo no single card fitted: paper this bright against the
+# frame's own white, where the first look takes 0.62. Anything from 0.70 to 0.85
+# gives the same answers across the library. See _paper_only_detection.
+PAPER_STRICT = 0.80
+# What that look discards must be dimmer than this to be believed as desk. Desk
+# measured 0.72-0.82 of the frame's white, prints wrongly discarded 0.92-0.96.
+DESK_DIM = 0.87
+# Share of the blob below which nothing much was cut, so whatever kept the blob
+# from fitting is still there.
+DESK_CUT_MIN = 0.02
 # How far the damped desk gamma may travel before it is cut off. This does
 # double duty: as the backstop it always was, and as the test for whether desk
 # matching should run at all. A background the damping cannot reach without
@@ -303,6 +313,9 @@ class Detection:
     # The same blob with any bridged-on desk glare cut off, or None when there
     # was none to cut. detect_print only; see single_fit.
     sheen_free: "Detection | None" = None
+    # The one card left when only the brightest paper counts, or None when that
+    # doesn't leave exactly a card on a dim desk. detect_print only.
+    paper_only: "Detection | None" = None
 
 
 def _segment_prints(path: str, size: int = 1100):
@@ -331,12 +344,18 @@ def _segment_prints(path: str, size: int = 1100):
     gray = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (5, 5), 0).astype(np.float32)
     edge = np.hypot(cv2.Scharr(gray, cv2.CV_32F, 1, 0), cv2.Scharr(gray, cv2.CV_32F, 0, 1))
     # close wide enough to bridge the photo window, then open to shed highlights
+    labels, stats, big = _paper_blobs(mask)
+    return dict(labels=labels, stats=stats, big=big, sc=sc, raw=raw, edge=edge,
+                bright=L / max(hi, 1e-6), neutral=chroma < 16)
+
+
+def _paper_blobs(mask: np.ndarray):
+    """(labels, stats, print-sized labels) of a paper mask, photo windows bridged."""
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((43, 43), np.uint8))
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((17, 17), np.uint8))
-
     n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
-    big = [i for i in range(1, n) if stats[i, cv2.CC_STAT_AREA] > 0.03 * H * W]
-    return dict(labels=labels, stats=stats, big=big, sc=sc, raw=raw, edge=edge)
+    big = [i for i in range(1, n) if stats[i, cv2.CC_STAT_AREA] > 0.03 * mask.size]
+    return labels, stats, big
 
 
 def paper_mask(path: str, shape) -> np.ndarray | None:
@@ -602,6 +621,7 @@ def detect_print(path: str, size: int = 1100) -> Detection:
     # allowed to stand, and docs/PIPELINE.md § 3 for why it must not simply
     # replace the first. Built last so it inherits the finished blob count.
     d.sheen_free = _trimmed_detection(seg, idx, d)
+    d.paper_only = _paper_only_detection(seg, idx, d)
     return d
 
 
@@ -620,6 +640,48 @@ def _trimmed_detection(seg, idx: int, raw: Detection):
     d = _card_detection(labels, 1, seg["sc"])
     if d is not None:
         d.n_blobs = raw.n_blobs
+    return d
+
+
+def _paper_only_detection(seg, idx: int, raw: Detection):
+    """The one card in the blob when only paper as bright as the frame's white
+    counts, or None if what that leaves, or what it discards, looks wrong.
+
+    `_sheen_free_bbox` tells sheen from card by how each piece ends, which needs
+    them to be separate pieces with soft ends. A sheen on textured wood is neither:
+    it runs straight into the card, and its own grain is as crisp as an edge (451
+    on one photo, against CARD_EDGE_SHARP's 450). A pale desk is worse, the whole
+    frame being one blob. Both are still dimmer than the card lying on them.
+
+    Not usable as the first look: some sheen is as bright as paper, and a print in
+    poorer light than its neighbours drops out exactly as desk does. So a card has
+    to be left with its four corners, and what was dropped has to be dim and hold
+    no photo window.
+    """
+    mask = ((seg["bright"] > PAPER_STRICT) & seg["neutral"]).astype(np.uint8) * 255
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))
+    labels, stats, big = _paper_blobs(mask)
+    if not big:
+        return None
+    d = _card_detection(labels, _largest_blob(dict(stats=stats, big=big)), seg["sc"])
+    if d is None or not d.cornered:
+        return None
+
+    card = np.zeros(labels.shape, np.uint8)
+    cv2.fillConvexPoly(card, np.round(d.quad * seg["sc"]).astype(np.int32), 1)
+    card = cv2.dilate(card, np.ones((9, 9), np.uint8)) > 0      # and its soft rim
+    blob = np.isin(seg["labels"], seg["big"])
+    cut = blob & ~card
+    if cut.sum() < DESK_CUT_MIN * blob.sum():
+        return None
+    paper = cut & seg["raw"]
+    if not paper.any() or np.median(seg["bright"][paper]) >= DESK_DIM:
+        return None
+    # Judged before the close, which fills a window in as readily as a gap
+    holes = paper_holes(seg["raw"] | card)
+    if (holes[2][1:, cv2.CC_STAT_AREA] > WINDOW_MIN_FRAC * holes[0].size).any():
+        return None
+    d.n_blobs = raw.n_blobs
     return d
 
 
@@ -653,6 +715,10 @@ def single_fit(det: Detection, args) -> tuple[bool, Detection]:
     crop would warp it. The library has one photo of each kind and they separate
     cleanly on this: the single reads aspect 1.434 (outside the band, rescued),
     the three-print row reads 1.581 (inside it, refused, fill 0.863).
+
+    `paper_only` comes last and is held to no such rule, because it isn't a
+    trimmed box: it finds the card's own four corners, and gives nothing at all
+    unless what it left out was desk.
     """
     if det.quad is None or det.n_blobs != 1:
         return False, det
@@ -662,6 +728,8 @@ def single_fit(det: Detection, args) -> tuple[bool, Detection]:
             and not (args.aspect_lo <= det.aspect <= args.aspect_hi)
             and single_gate(det.sheen_free, args)):
         return True, det.sheen_free
+    if det.paper_only is not None and single_gate(det.paper_only, args):
+        return True, det.paper_only
     return False, det
 
 

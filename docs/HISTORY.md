@@ -2140,6 +2140,15 @@ three things the first three sets had not:
 
 The three earlier merges were redone with these rules the same day, and balanced again.
 
+## 2026-12-26 — Single cards beside shiny or pale desk
+
+`161418878` and `161437602` went to review as near-misses (aspect 1.545 / 1.438, fill
+0.900 / 0.857): one card each, with sheen in the corner of the frame welded on. Counting
+only paper near the frame's white leaves aspect 1.594 / 1.598, fill 0.997 / 0.993. The
+sweep over 340 photos turned up a third, `154128792`, a lone card on a pale desk that had
+been passing as a multi-print photo since November (1.590 / 0.992). No other verdict or
+crop corner changed. `docs/PIPELINE.md` § 3.
+
 ## Known unfixable, so nobody re-litigates them
 
 - **Blown white references.** Where the paper is already clipped in the original

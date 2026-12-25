@@ -232,7 +232,29 @@ Three details are load-bearing:
   really sheen (38% against 34% — overlapping), and mean chroma per piece (4.4
   against 4.7).
 
-The rescue is ported too: `detectPrint()` returns a `sheenFree` reading of the
+**When the sheen can't be parted from the card**, one last look counts only paper
+near the frame's own white: `L > PAPER_STRICT` (0.80) `× p99` instead of 0.62
+(`_paper_only_detection`). The edge test above needs sheen to be its own piece with a
+soft end. On textured wood it is neither: in `161418878` it runs straight into the card,
+and in `161437602` its grain scores 451 against `CARD_EDGE_SHARP`'s 450. In `154128792`
+the whole desk is pale and the blob is the entire frame. All three are dimmer than the
+card (0.72–0.82 of the frame's white against 0.91+).
+
+It can't be the first look, because a print in poorer light than its neighbours drops
+out just as desk does. It stands only when every other fit has failed and:
+
+- the card left has its **four corners** (`_card_quad`), and passes the single gate;
+- what was cut is **dim** (`DESK_DIM` = 0.87), and more than a trace (`DESK_CUT_MIN`);
+- what was cut holds **no photo window**, so it isn't a print in the shade.
+
+What it cannot see is a blank strip of a second print in deep shade: dim, and no
+picture. Sweeping 340 photos it promotes those three and moves nothing else, and any
+`PAPER_STRICT` from 0.70 to 0.85 gives the same three. It is exempt from the aspect rule
+above because it is not a box trimmed off a blob: `153435918` gets nothing from it.
+
+Python only so far. The app crops `161437602` by itself and flags `161418878`.
+
+The *sheen-free* rescue is ported: `detectPrint()` returns a `sheenFree` reading of the
 largest blob, re-traced clipped to the box so its solidity is measured on what
 survives — off the *clipped hull* it would be 1 by construction, since a hull is
 convex, and would wave anything through. `153435918` is untouched there because

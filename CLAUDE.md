@@ -189,11 +189,13 @@ http/https, which is why the tools can drive the local files directly.
 
 `checleaner.py` is the reference; `checleaner.html` is a nearly complete port.
 `MULTI_WINDOWS`, `CARD_EDGE_SHARP` and `TILT_COHERENCE` are calibrated against the
-app's own pixels, not copied — canvas decoding isn't `cv2`'s. Two things are
+app's own pixels, not copied — canvas decoding isn't `cv2`'s. Three things are
 desktop-only:
 
 - **Desk matching never can be ported.** Its target is a folder-wide median and the
   app sees one photo at a time. Not a gap to close.
+- **The brightest-paper look** (`_paper_only_detection`, § 3) isn't ported yet. It
+  would need its own calibration.
 - **Content reorientation is off on `file://`**, where the app keeps its manual ⟲/⟳
   buttons. Hosted, it works.
 
@@ -232,6 +234,9 @@ second becomes worth retrying only if the split-prints next step lands.
 - **The sheen-free box is a second opinion in `detect_print`, never a replacement**
   (§ 3). `single_fit()` tries it only when the blob's *aspect* is what failed.
   Loosening that to any failure turned a real 3-print row into a single card.
+- **`paper_only` comes after it, and only as a last resort** (§ 3). Its guards (four
+  corners, the cut part dim and without a photo window) are what stop it cropping to
+  the best-lit print of a pair. Don't drop one because the library never trips it.
 - **Frame tilt comes from the prints' own edges** (`_edge_dirs`, § 6), not from a
   rectangle fitted to the blob and not from the photo windows. Both alternatives
   fail silently on real photos, and remain only as fallbacks behind

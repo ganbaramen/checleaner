@@ -262,6 +262,48 @@ def make_single_with_welded_glare(frame_w=1200, seed=0):
     return np.clip(img, 0, 255).astype(np.uint8)
 
 
+def make_single_on_shiny_wood(frame_w=1200, seed=0):
+    """A lone card with sheen on textured wood running into its corner.
+
+    The other glare fixture's patch stands off the card and fades out. This one
+    touches it, and its grain ends as crisply as a card does, so neither tell
+    works. What is left is that it is dimmer than the paper.
+    """
+    img = make_single(frame_w, seed=seed).astype(np.float32)
+    h, w = img.shape[:2]
+    card_h = int(h * 0.62)
+    card_w = int(card_h / ASPECT)
+    y0, x0 = (h - card_h) // 2, (w - card_w) // 2
+    sheen = np.full((h, w, 3), BORDER * 0.76, np.float32)
+    sheen[::24] = sheen[1::24] = sheen[2::24] = DESK          # the grain
+    patch = np.zeros((h, w), bool)
+    patch[:y0 + card_h // 5, :x0 + card_w // 4] = True
+    patch[y0:y0 + card_h, x0:x0 + card_w] = False
+    img[patch] = sheen[patch]
+    return np.clip(img, 0, 255).astype(np.uint8)
+
+
+def make_pair_one_in_shade(frame_w=1200, light=0.78, picture=True, glare=0, seed=0):
+    """Two prints touching, the right one in poorer light. Take only the brightest
+    paper and the left one is a perfect single card. `glare` puts that many px of
+    dim sheen between them instead, which is then all that joins them. Without its
+    `picture` the right one is just a strip of blank border."""
+    frame_h = int(frame_w * 0.9)
+    img = np.clip(DESK + _noise((frame_h, frame_w, 3), 2, seed), 0, 255)
+    card_h = int(frame_h * 0.7)
+    card_w = int(card_h / ASPECT)
+    y0, x0 = (frame_h - card_h) // 2, (frame_w - 2 * card_w - glare) // 2
+    img[y0:y0+card_h, x0+card_w:x0+card_w+glare] = BORDER * 0.76
+    for c, k in enumerate((1.0, light)):
+        x = x0 + c * (card_w + glare)
+        shown = card_w if c == 0 or picture else int(card_w * 0.45)
+        img[y0:y0+card_h, x:x+shown] = BORDER * k
+        if c == 0 or picture:
+            img[y0+int(card_h*.10):y0+int(card_h*.72),
+                x+int(card_w*.14):x+int(card_w*.86)] = WINDOW * k
+    return np.clip(img, 0, 255).astype(np.uint8)
+
+
 def make_flush_grid(frame_w=1500, n=3, seed=13):
     """An n x n block of cards laid flush, with no gaps at all.
 
@@ -725,6 +767,9 @@ def test_window_backstop_is_stricter_for_a_confident_card_fit():
 # Real photos whose single-card fit is only reachable once desk glare welded on
 # by the segmentation close is cut off. See single_fit.
 REAL_GLARE_RESCUE = ["145119616"]
+# ...and ones where that cut fails, because the glare touches the card or is as
+# crisp as one, or the whole desk is pale. See _paper_only_detection.
+REAL_DIM_DESK_RESCUE = ["161418878", "161437602", "154128792"]
 
 
 REAL_TILT = {
@@ -868,6 +913,33 @@ def test_glare_welded_to_a_card_is_cut_before_the_fit():
     assert abs(fit.aspect - ASPECT) < 0.03, f"rescued aspect {fit.aspect:.3f}"
 
 
+def test_glare_running_into_a_card_is_told_apart_by_being_dimmer():
+    path = _write(make_single_on_shiny_wood())
+    try:
+        det = detect_print(path)
+        ok, fit = single_fit(det, DEFAULTS)
+    finally:
+        os.unlink(path)
+    assert not checleaner.single_gate(det, DEFAULTS), "fixture's glare no longer spoils the fit"
+    assert det.sheen_free is None or not checleaner.single_gate(det.sheen_free, DEFAULTS), (
+        "fixture is already handled by the sheen trim, so it tests nothing new")
+    assert ok and fit is det.paper_only, "card on shiny wood was not rescued"
+    assert abs(fit.aspect - ASPECT) < 0.03, f"rescued aspect {fit.aspect:.3f}"
+
+
+def test_a_print_in_the_shade_is_not_dropped_as_desk():
+    """The brightest-paper look would crop to one print and lose the other. In the
+    shade its picture gives it away; in good light, joined on by glare and with no
+    picture showing, its brightness does."""
+    for light, picture, glare in ((0.78, True, 0), (1.0, False, 60)):
+        path = _write(make_pair_one_in_shade(light=light, picture=picture, glare=glare))
+        try:
+            ok, _ = single_fit(detect_print(path), DEFAULTS)
+        finally:
+            os.unlink(path)
+        assert not ok, f"cropped to one print of two (light {light}, picture {picture})"
+
+
 def test_a_ragged_blob_is_not_rescued_by_the_sheen_trim():
     """Only a distorted *shape* may be rescued. A blob whose aspect is already
     card-like and which failed on fill or solidity failed because its outline is
@@ -1008,6 +1080,17 @@ def test_real_glare_welded_cards_still_crop():
         assert ok, (f"{stamp}: not rescued (raw aspect {det.aspect:.3f}, "
                     f"fill {det.fill:.3f}, solidity {det.solidity:.3f})")
         assert fit is det.sheen_free, f"{stamp}: rescued but fitted on the raw blob"
+        assert count_windows(path) < DEFAULTS.card_windows, (
+            f"{stamp}: the window backstop would overrule this anyway")
+    for stamp in REAL_DIM_DESK_RESCUE:
+        path = _photo(folder, stamp)
+        if path is None:
+            continue
+        checked += 1
+        det = detect_print(path)
+        ok, fit = single_fit(det, DEFAULTS)
+        assert ok and fit is det.paper_only, f"{stamp}: not rescued by the brightest-paper look"
+        assert abs(fit.aspect - ASPECT) < 0.03, f"{stamp}: rescued aspect {fit.aspect:.3f}"
         assert count_windows(path) < DEFAULTS.card_windows, (
             f"{stamp}: the window backstop would overrule this anyway")
     if checked == 0:
