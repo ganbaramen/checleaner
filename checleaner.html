@@ -566,39 +566,37 @@ async function measure({ data, w, h, paper, ask }, lut = AS_IS) {
   return { white: [0, 1, 2].map(median), black: [0, 1, 2].map(mean), clipped: bright ? clipped / bright : 0 };
 }
 
-/* Per-channel gain+offset in linear light, iterated because applying the
-   transform moves the very pixels the anchors were measured from.
+/* Per-channel gain+offset in linear light mapping the measured white and black onto
+   their targets. Port of solve_levels.
 
-   Two things keep it from running away. It re-measures in floats: rounded to
-   bytes, the reading rarely gets inside the 0.4% tolerance. And it returns the
-   closest pass it saw, not the last one. The photo itself is bytes, so on some
-   the reading steps from one side of the tolerance to the other for ever, and
-   each extra nudge puts more of the border over the 250 clip until the white
-   reference falls through to something darker (022356313 came out at twice the
-   gain it needed). */
+   White needs one pass: the gain puts the border `m0` measured exactly on target.
+   It is never re-aimed from the corrected frame, because measure() skips pixels at
+   250 and over: the brightest part of an unevenly lit border drops out there, the
+   rest reads as too dark, and re-aiming raises the gain, which hides more of it.
+
+   Black is a mean, and the pixels clipped at 0 pull it off, so it is re-aimed. The
+   closest pass is returned, not the last: the photo is bytes, so on some the reading
+   steps from one side of the tolerance to the other for ever. */
 async function solveLevels(frame, m0) {
   const wt = toLinear(WHITE_TARGET), bt = toLinear(BLACK_TARGET);
-  let W = [wt, wt, wt], B = [bt, bt, bt], gain = [1, 1, 1], off = [0, 0, 0];
+  const B = [bt, bt, bt], gain = [1, 1, 1], off = [0, 0, 0];
   let best = null;
   for (let it = 0; it < 6; it++) {
     for (let c = 0; c < 3; c++) {
-      gain[c] = (W[c] - B[c]) / (m0.white[c] - m0.black[c]);
+      gain[c] = (wt - B[c]) / (m0.white[c] - m0.black[c]);
       off[c]  = B[c] - gain[c] * m0.black[c];
     }
-    // same mask the targets were measured with, or the loop chases an anchor
-    // taken somewhere else and never converges
+    // the mask m0 was measured with, as `frame` holds it
     const got = await measure(frame, curves(gain, off));
     if (!got) break;
-    let done = true, miss = 0;
+    let miss = 0;
     for (let c = 0; c < 3; c++) {
-      const ew = wt / got.white[c], eb = bt - got.black[c];
-      if (Math.abs(ew - 1) > 0.004 || Math.abs(eb) > 0.0004) done = false;
-      // both against their own tolerance, so neither end can hide the other
-      miss = Math.max(miss, Math.abs(ew - 1) / 0.004, Math.abs(eb) / 0.0004);
-      W[c] *= ew; B[c] += eb;
+      const eb = bt - got.black[c];
+      miss = Math.max(miss, Math.abs(eb));
+      B[c] += eb;
     }
     if (!best || miss < best.miss) best = { miss, gain: gain.slice(), off: off.slice() };
-    if (done) break;
+    if (miss <= 0.0004) break;
   }
   return best ? { gain: best.gain, off: best.off } : { gain, off };
 }

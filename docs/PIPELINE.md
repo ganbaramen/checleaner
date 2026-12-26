@@ -87,12 +87,11 @@ pixels clipped at 0 pull it off, so re-measure the corrected frame and nudge the
 **White is never re-aimed from the corrected frame.** `measure()` skips pixels at 250
 and over, so on an unevenly lit border the corrected bright end drops out, the rest
 reads as too dark, and re-aiming raises the gain, which hides more of the border.
-`checleaner.py` did that until 2026-12-26 and left 42 of 276 photos at 244–254.
+Both implementations did that until 2026-12-26; `checleaner.py` left 42 of 276 photos
+at 244–254.
 
-The app still re-aims both ends, and keeps the **closest pass it saw** rather than the
-last, which stops the worst of it (`022356313` ran away to twice the gain it needed).
-It does not cure the cause: where the loop *settles* too bright, the closest pass is the
-bright one.
+The app keeps the **closest black pass it saw** rather than the last. The photo is
+bytes, so on some the reading steps over the tolerance and never settles.
 
 Highlights get a **soft shoulder** (`tanh` above a knee at 0.90 linear) instead of
 hard clipping. Without it, brightening a border turns paper texture into a flat

@@ -2243,6 +2243,17 @@ the prints. Over all eight layouts the two real gaps score 0.99 and no picture p
 Left as is: the close-up face in set2 is overexposed on the print, and has a faint tone
 step across the nose where the merge changes shots around the streak in `120641382`.
 
+## 2026-12-26 — The phone app stops brightening borders twice
+
+The script's fix above, ported: white aimed once, only black re-aimed. Over all 288
+photos the border as first measured now ends on 238.8 on every one. Before, it ended
+above 244 on 54 and above 250 on 21 (`234907246` and `040711743` among the worst).
+
+Turns and single-or-not are unchanged. A dozen or so group crops moved by up to 20 px,
+because the levelling reads the corrected frame, and one card back (`035651788`) is now
+cropped where it was left whole. `082648513` gained a "desk still on the top edge"
+warning that is false: its crop is the same, and the dark there is pink marker.
+
 ## Known unfixable, so nobody re-litigates them
 
 - **Blown white references.** Where the paper is already clipped in the original

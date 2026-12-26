@@ -472,11 +472,11 @@ def white_slack(name):
 
 
 def test_web_level_solve_keeps_its_closest_pass():
-    """On some photos the solve never settles, and keeps pushing a border that is
-    already right until it crosses the 250 clip and the reading falls through to
-    something darker. Returning the last pass gave 022356313 twice the gain it
-    needed. No synthetic frame drifts like that, so the page's solve is handed the
-    drift as a script of readings, the first of them nearly right."""
+    """On some photos the black reading never settles, because the photo is bytes and
+    it steps from one side of the tolerance to the other. No synthetic frame drifts
+    like that, so the page's solve is handed the drift as a script of readings, the
+    first of them nearly right. The white reading is one an uneven border gives
+    (224): re-aiming at that is what brightened borders twice."""
     if drive_page is None:
         skip("Playwright not installed")
     from playwright.sync_api import sync_playwright
@@ -485,18 +485,62 @@ def test_web_level_solve_keeps_its_closest_pass():
         browser = p.chromium.launch()
         page = browser.new_page()
         page.goto(f"file://{PAGE}")
-        gain = page.evaluate("""async () => {
-          const at = v => [v, v, v].map(toLinear), black = at(BLACK_TARGET);
-          const script = [237.2, 236, 224, 187, 187, 187], real = measure;
+        got = page.evaluate("""async () => {
+          const at = v => [v, v, v].map(toLinear), bt = toLinear(BLACK_TARGET);
+          const script = [0.0005, 0.002, 0.004, 0.004, 0.004, 0.004], real = measure;
           let k = 0;
-          measure = () => ({ white: at(script[k++]), black, clipped: 0 });
-          const { gain } = await solveLevels(null, { white: at(200), black: at(4) });
+          measure = () => {
+            const b = bt + script[k++];
+            return { white: at(224), black: [b, b, b], clipped: 0 };
+          };
+          const { gain, off } = await solveLevels(null, { white: at(200), black: at(4) });
           measure = real;
-          return [gain[0], (toLinear(WHITE_TARGET) - black[0]) / (toLinear(200) - toLinear(4))];
+          const want = (toLinear(WHITE_TARGET) - bt) / (toLinear(200) - toLinear(4));
+          return { gain: gain[0], off: off[0], want, wantOff: bt - want * toLinear(4) };
         }""")
         browser.close()
-    assert abs(gain[0] / gain[1] - 1) < 1e-6, \
-        f"gain {gain[0]:.3f}, want the closest pass's {gain[1]:.3f}"
+    assert abs(got["gain"] / got["want"] - 1) < 1e-6, \
+        f"gain {got['gain']:.4f}, want the first pass's {got['want']:.4f}"
+    assert abs(got["off"] - got["wantOff"]) < 1e-7, \
+        f"offset {got['off']:.6f}, want the first pass's {got['wantOff']:.6f}"
+
+
+def test_web_unevenly_lit_border_is_not_brightened_twice():
+    """The border first measured must end on 238.8 however unevenly it is lit: the
+    failure test_pipeline.py's test of this name guards, through the page's own
+    solve. The light falls off steadily here, because the page measures a smaller
+    copy and that test's step does not hide any border from it."""
+    if drive_page is None:
+        skip("Playwright not installed")
+    from playwright.sync_api import sync_playwright
+    from tools.webdetect import PAGE, DONE
+    rgb = make_single().astype(np.float32)
+    rgb *= np.linspace(0.8, 1, rgb.shape[0], dtype=np.float32)[:, None, None]
+    with sync_playwright() as p, tempfile.TemporaryDirectory() as tmp:
+        shot = os.path.join(tmp, "uneven.png")
+        Image.fromarray(np.uint8(np.round(rgb))).save(shot)
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        page.goto(f"file://{PAGE}")
+        page.evaluate("""() => {
+          const real = solveLevels;
+          solveLevels = async (frame, m0) => {
+            const got = await real(frame, m0);
+            const seen = await measure(frame, curves(got.gain, got.off));
+            window.solved = { landed: m0.white.map((v, c) => toSRGB(v * got.gain[c] + got.off[c])),
+                              seen: seen.white.map(toSRGB) };
+            return got;
+          };
+        }""")
+        page.set_input_files("#pick", shot)
+        page.wait_for_function(DONE, timeout=60000)
+        solved = page.evaluate("() => window.solved")
+        browser.close()
+    assert np.all(np.abs(np.array(solved["landed"]) - 238.8) < 0.5), \
+        f"border landed {np.round(solved['landed'], 1)}, want 238.8"
+    # the premise: a re-read of the corrected frame really does come out dark
+    assert max(solved["seen"]) < 237, \
+        f"fixture is lit too evenly to test this: {np.round(solved['seen'], 1)}"
 
 
 def test_web_output_hits_the_colour_targets():
