@@ -282,6 +282,29 @@ def test_wood_enclosed_by_prints_is_desk_and_a_dark_picture_is_not():
     assert not desk[picture].any() and not desk[jacket].any(), "a picture was taken for desk"
 
 
+def test_a_wide_floor_does_not_teach_it_that_black_is_wood():
+    """20261226_set1 has black floor down one side. So much of the "wood" was
+    floor that trimming could not get rid of it, and pictures with a black backdrop
+    were blended as desk, which let a blown streak through as a grey patch."""
+    rng = np.random.default_rng(3)
+    wood, floor = np.float32([0.02, 0.028, 0.04]), np.float32([0.004, 0.005, 0.009])
+    scene = np.empty((700, 1850, 3), np.float32)
+    scene[:] = wood
+    scene[:, :1000] = floor
+    scene[150:550, 1150:1750] = 0.7
+    gap, picture = np.s_[200:500, 1200:1380], np.s_[200:500, 1500:1680]
+    scene[gap], scene[picture] = wood * 1.1, np.float32([0.009, 0.011, 0.014])
+    grain = cv2.GaussianBlur(rng.normal(0, 1, scene.shape[:2]).astype(np.float32), (0, 0), 6)
+    scene *= np.exp(0.3 * grain / grain.std())[..., None]
+    # things lie about on a floor, in every dark shade
+    mess = np.dstack([cv2.GaussianBlur(rng.normal(0, 1, (700, 1000)).astype(np.float32), (0, 0), 25)
+                      for _ in range(3)])
+    scene[:, :1000] *= np.exp(0.9 * mess / mess.std())
+    desk = gm._desk(scene.mean(-1) > 0.3, scene)
+    assert desk[gap][20:-20, 20:-20].all(), "the gap was taken for a picture"
+    assert not desk[picture].any(), "a black backdrop was taken for desk"
+
+
 def _stack(*frames):
     Y = np.stack([np.float32(f) for f in frames])
     return Y, np.ones(Y.shape, bool)

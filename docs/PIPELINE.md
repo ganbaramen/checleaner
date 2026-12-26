@@ -1250,11 +1250,12 @@ reflection-free, so outside the prints (`_desk`) the shots are blended over
 
 Wood with prints on every side has a picture's outline, so there the colour decides:
 an enclosed gap is desk if `DESK_ALIKE` = 0.7 of it is within `DESK_SIGMA` = 2 spreads
-of the open desk's colour. The two real gaps score 0.99+; the highest picture of that
-size in five real sets scores 0.43. That margin depends on trimming the sample of wood
-first (`DESK_TRIMS`): with the floor past the desk's edge left in, a black shirt scored
-0.94. It also depends on every print's outline being whole, so paper is judged against
-the paper near it (`_paper_white`), not one white for a frame whose light falls off.
+of the open desk's colour. The two real gaps score 0.99; the highest picture of that
+size in eight real sets scores 0.31. That margin depends on a clean sample of wood. It is
+taken within `DESK_REACH` = 100 px of the prints and then trimmed (`DESK_TRIMS`): with the
+floor past the desk's edge left in, a black shirt scored 0.94, and where the floor was too
+much of the frame to trim away, black backdrops scored up to 1.00. It also depends on
+every print's outline being whole, so paper is judged against the paper near it (`_paper_white`), not one white for a frame whose light falls off.
 
 Two rules cover what borders do that pictures don't. A dark line thinner than `CRACK`
 is not a clean view, unless it is coloured like ink: the crack between two prints is

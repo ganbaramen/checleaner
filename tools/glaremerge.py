@@ -95,11 +95,13 @@ DESK_SMOOTH = 80.0          # px
 DESK_COST = 3.0
 DESK_MIN_PRINT = 0.004      # share of the frame; smaller pale things are on the desk
 DESK_CLEAR = 41             # px
+DESK_REACH = 100            # px; wood is sampled this near the prints. Further out is
+                            # floor, which taught it that black is a colour of wood
 DESK_SIGMA = 2.0
 DESK_SLACK = 0.1            # log units; the wood's hue is steadier than its measurement
 DESK_TRIMS = 7
 DESK_ALIKE = 0.7            # share of a gap that is wood-coloured; the two real gaps
-                            # have 0.99+, and no picture this size in five sets passes 0.43
+                            # have 0.99, and no picture this size in eight sets passes 0.31
 DESK_GAP_MIN = 5000         # px; slivers of a picture can match by chance
 LIGHT_ORDER = 3             # polynomial surface for a shot's lighting
 LIGHT_SCATTER = 0.08        # log units; further off the surface than this fades out
@@ -349,12 +351,15 @@ def _desk(pale, colour):
     prints = cv2.drawContours(np.zeros(pale.shape, np.uint8), big, -1, 1, cv2.FILLED)
     desk = 1 - prints
 
-    # What the wood looks like, from the desk well clear of the paper and of any
-    # corner no shot covers, less what isn't wood: a floor past the desk's edge, or
-    # a few pixels blurred into black, stretch the spread until pictures pass too.
+    # What the wood looks like, from the desk clear of the paper and of any corner
+    # no shot covers, less what isn't wood: a floor past the desk's edge, or a few
+    # pixels blurred into black, stretch the spread until pictures pass too. Trimming
+    # alone can't save a sample that is a third floor, so none is taken far from the
+    # prints, which do lie on the desk.
     c = np.log(np.maximum(_blur(colour, 6), 1e-4))
     open_desk = desk & (colour.max(-1) > 0)
-    wood = c[cv2.erode(open_desk.astype(np.uint8), _disc(DESK_CLEAR), borderValue=1) > 0]
+    near = cv2.distanceTransform(1 - prints, cv2.DIST_L2, 5) < DESK_REACH
+    wood = c[near & (cv2.erode(open_desk.astype(np.uint8), _disc(DESK_CLEAR), borderValue=1) > 0)]
     if len(wood) < DESK_GAP_MIN:
         return desk.astype(np.float32)
     keep = np.ones(len(wood), bool)

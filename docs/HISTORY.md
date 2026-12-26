@@ -2227,6 +2227,22 @@ their paper came out half a level brighter.
 level solve, and it matches `checleaner.py`, but `153435918` and `165923174` stopped being
 turned upright.
 
+## 2026-12-26 — Three more layouts, and a floor mistaken for wood
+
+`20261226_set1` (3 shots, tilts 1.2–17.8°), `_set2` (3, 18.6–24.5°) and `_set3` (4,
+2.7–17.7°) through glaremerge. All three balanced, turned upright, no flags.
+
+Set1 first came out with grey patches in two pictures, where one shot had a blown
+streak. The choice of shot there was right; the pictures had been labelled *desk*, whose
+even blend lets some of every shot in. Black floor beside the desk was in the sample of
+wood, too much of it to trim, so black backdrops passed as wood: up to 1.00 against a
+limit of 0.7, and one of set3's at 0.77. The sample now stops `DESK_REACH` = 100 px from
+the prints. Over all eight layouts the two real gaps score 0.99 and no picture passes
+0.31. No label changed in the five earlier layouts, so those merges were not redone.
+
+Left as is: the close-up face in set2 is overexposed on the print, and has a faint tone
+step across the nose where the merge changes shots around the streak in `120641382`.
+
 ## Known unfixable, so nobody re-litigates them
 
 - **Blown white references.** Where the paper is already clipped in the original
