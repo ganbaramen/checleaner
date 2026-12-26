@@ -64,8 +64,9 @@ python3 checleaner.py chekis/main/ --force    # reprocess everything, not just n
 
 A file already in `balanced/` or `review/` is skipped, and its `report.csv` row
 is reused — the pipeline is deterministic, so redoing it would give the same
-bytes. Drop new photos in and rerun; only those get processed (~3 s each to
-measure, ~10 s to crop and colour). **Pass `--force` after a code or calibration
+bytes. Drop new photos in and rerun; only those get processed (~0.5 s each in
+a big batch, a second or so in a small one). `--jobs` sets how many are worked on at
+once (default 8) and never changes the output. **Pass `--force` after a code or calibration
 change**, or the old outputs stand.
 
 `report.csv` records every measurement and flag, including for files that passed

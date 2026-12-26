@@ -1170,6 +1170,37 @@ def test_cached_measurement_round_trips_and_rejects_bad_rows():
     assert _cached_measurement(None) is None
 
 
+def test_the_looked_up_curve_is_the_computed_one():
+    """apply() evaluates its curve once per 8-bit value and looks the rest up. Float
+    input takes the direct route, so the two must agree on every value."""
+    rgb = np.random.default_rng(0).permutation(
+        np.repeat(np.arange(256, dtype=np.uint8), 300)).reshape(160, 160, 3)
+    curve = (np.array([1.5, 1.4, 1.6]), np.array([-1e-3, 2e-3, 0.0]),
+             np.array([0.93, 1.0, 1.1]), np.full(3, 0.86), np.full(3, 7e-4))
+    looked_up = checleaner.apply(rgb, *curve)
+    assert np.array_equal(looked_up, checleaner.apply(rgb.astype(np.float32), *curve))
+    assert len(np.unique(looked_up)) > 100, "a flat curve would prove nothing"
+
+
+def test_jobs_does_not_change_the_output():
+    """One photo at a time or several at once: same files, same bytes, same report.
+    A blank frame rides along, since a photo with no print must not end the run."""
+    with tempfile.TemporaryDirectory() as tmp:
+        frames = [make_single(seed=i * 10, upside_down=i == 1) for i in range(3)]
+        frames.append(np.clip(DESK + _noise((900, 1200, 3), 2, 5), 0, 255).astype(np.uint8))
+        for i, rgb in enumerate(frames):
+            cv2.imwrite(os.path.join(tmp, f"{i}.jpg"), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+        made = []
+        for jobs in ("1", "3"):
+            out = os.path.join(tmp, "out" + jobs)
+            with contextlib.redirect_stdout(io.StringIO()):
+                assert run(build_parser().parse_args([tmp, "-o", out, "--jobs", jobs])) == 0
+            made.append({os.path.relpath(p, out): open(p, "rb").read()
+                         for p in glob.glob(os.path.join(out, "**", "*.*"), recursive=True)})
+        assert len([n for n in made[0] if n.endswith(".jpg")]) == 4, sorted(made[0])
+        assert made[0] == made[1], "output depends on --jobs"
+
+
 def test_rerun_skips_measuring_unchanged_files():
     """The end-to-end behaviour this was built for: replace one input, delete
     its output, rerun -- only that one file should be measured, and the desk

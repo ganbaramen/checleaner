@@ -19,7 +19,7 @@ python3 checleaner.py chekis/main/            # -> balanced, review, report.csv 
 python3 checleaner.py chekis/main/ --dry-run  # measure and report, write nothing
 ```
 
-~10 s per photo. Source photos are never modified in place — output goes to
+~0.5 s per photo in a big batch. Source photos are never modified in place — output goes to
 `balanced/` (and `review/` for anything the CLI isn't confident about),
 keeping the original filename. `report.csv` records every measurement and
 flag, including for files that passed.

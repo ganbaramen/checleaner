@@ -34,9 +34,11 @@ from __future__ import annotations
 import argparse
 import ast
 import csv
+import multiprocessing
 import os
 import sys
 import textwrap
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -231,15 +233,31 @@ def measure(rgb: np.ndarray, min_desk_px: int = 40_000,
     desk_mask = ((rgb[:, :, 0] > rgb[:, :, 2] + 12) & (lum > 25) & (lum < 190)
                  & (sd < np.percentile(sd, 45)))
 
-    lin = to_linear(rgb)
-    desk = np.median(lin[desk_mask], axis=0) if desk_mask.sum() >= min_desk_px else None
+    # Converted after masking, not before: the masks keep a fraction of the frame,
+    # and the power curve is the expensive half of measuring it.
+    desk = (np.median(to_linear(rgb[desk_mask]), axis=0)
+            if desk_mask.sum() >= min_desk_px else None)
     return Measurement(
-        white=np.median(lin[white_mask], axis=0),
-        black=lin[black_mask].mean(axis=0),
+        white=np.median(to_linear(rgb[white_mask]), axis=0),
+        black=to_linear(rgb[black_mask]).mean(axis=0),
         desk=desk,
         white_clipped=clipped,
         desk_px=int(desk_mask.sum()),
     )
+
+
+def _curve(rgb: np.ndarray, fn) -> np.ndarray:
+    """`fn` over every pixel, where each output channel depends only on its own input.
+
+    An 8-bit channel holds 256 values however many pixels there are, so `fn` is
+    evaluated once per value and looked up -- the same numbers as evaluating it on
+    the frame, and most of a run's time saved. Float input has no such table and
+    is computed directly.
+    """
+    if rgb.dtype != np.uint8:
+        return fn(rgb)
+    ramp = np.repeat(np.arange(256, dtype=np.uint8)[:, None, None], 3, axis=2)
+    return cv2.LUT(rgb, fn(ramp).reshape(1, 256, 3))
 
 
 def solve_levels(rgb: np.ndarray, m: Measurement, white_t, black_t, iters=6,
@@ -251,19 +269,28 @@ def solve_levels(rgb: np.ndarray, m: Measurement, white_t, black_t, iters=6,
     must be the same mask `m` was measured with, or the loop chases a target
     measured somewhere else and never converges.
     """
+    return _solve_and_measure(rgb, m, white_t, black_t, iters, paper)[:2]
+
+
+def _solve_and_measure(rgb, m: Measurement, white_t, black_t, iters=6, paper=None):
+    """solve_levels, plus the corrected frame's own Measurement. The loop has
+    already taken it by the time it converges, so the caller needn't repeat it."""
+    def corrected():
+        return _curve(rgb, lambda x: to_srgb(
+            soft_shoulder(np.clip(to_linear(x) * gain + off, 0, None))))
+
     W, B = white_t.copy(), black_t.copy()
     gain = off = None
     for _ in range(iters):
         gain = (W - B) / (m.white - m.black)
         off = B - gain * m.black
-        corrected = to_srgb(soft_shoulder(np.clip(to_linear(rgb) * gain + off, 0, None)))
-        got = measure(corrected, paper=paper)
+        got = measure(corrected(), paper=paper)
         err_w, err_b = white_t / got.white, black_t - got.black
         if np.max(np.abs(err_w - 1)) < 0.004 and np.max(np.abs(err_b)) < 0.0004:
-            break
+            return gain, off, got
         W = W * err_w
         B = B + err_b
-    return gain, off
+    return gain, off, measure(corrected(), paper=paper)
 
 
 def desk_gamma(desk_lin, target_u, white_t, black_t, strength, clamp=DESK_CLAMP):
@@ -283,12 +310,13 @@ def desk_gamma(desk_lin, target_u, white_t, black_t, strength, clamp=DESK_CLAMP)
 
 
 def apply(rgb8: np.ndarray, gain, off, gamma, white_t, black_t) -> np.ndarray:
-    lin = to_linear(rgb8)
-    u = np.clip((lin * gain + off - black_t) / (white_t - black_t), 0, None)
-    if gamma is not None and not np.allclose(gamma, 1):
-        u = np.power(u, gamma)
-    return to_srgb(soft_shoulder(np.clip(black_t + u * (white_t - black_t), 0, None))
-                   ).round().astype(np.uint8)
+    def curve(x):
+        u = np.clip((to_linear(x) * gain + off - black_t) / (white_t - black_t), 0, None)
+        if gamma is not None and not np.allclose(gamma, 1):
+            u = np.power(u, gamma)
+        return to_srgb(soft_shoulder(np.clip(black_t + u * (white_t - black_t), 0, None))
+                       ).round().astype(np.uint8)
+    return _curve(rgb8, curve)
 
 
 # ------------------------------------------------------------------- geometry
@@ -318,13 +346,32 @@ class Detection:
     paper_only: "Detection | None" = None
 
 
+# Decoded frames and segmentations of the photo _measure_job is on, or None outside
+# it. Off by default because it is keyed by path alone: a caller that rewrites a
+# file and looks again must get the new one.
+_MEMO: dict | None = None
+
+
+def _memo(key, fn):
+    if _MEMO is None:
+        return fn()
+    if key not in _MEMO:
+        _MEMO[key] = fn()
+    return _MEMO[key]
+
+
 def _segment_prints(path: str, size: int = 1100):
+    """_segment, done once per photo and size: several detectors read the same one."""
+    return _memo((path, size), lambda: _segment(path, size))
+
+
+def _segment(path: str, size: int):
     """Paper-frame segmentation shared by detect_print and detect_all_prints:
     bright *and* near-neutral, which desk never is. See docs/PIPELINE.md § 3
     for why this beats segmenting "everything that isn't desk". Returns None
     if the file can't be read.
     """
-    img = cv2.imread(path)
+    img = _memo(path, lambda: cv2.imread(path))
     if img is None:
         return None
     h, w = img.shape[:2]
@@ -790,6 +837,8 @@ def detect_all_prints(path: str, size: int = 1100) -> list[Detection]:
         d.window_tilts = _window_tilts(seg["labels"], idx)
         d.edge_dirs = _edge_dirs(seg["labels"], idx)
         dets.append(d)
+    if not dets:
+        return []                                     # no print in the frame
     # Desk glare gets its own blob here just as it does in detect_print, and it
     # is worse in this direction: align_multi crops around the *union* of every
     # blob, so one bright patch off in a corner drags the crop out to cover it
@@ -1626,13 +1675,10 @@ def _measure_file(path, r: Result, white_t, black_t, max_gain):
     Returns (gain, off, desk), with desk None when no desk is visible."""
     thumb = Image.open(path)
     thumb.thumbnail((1400, 1400))
-    rgb = np.asarray(thumb.convert("RGB")).astype(np.float32)
+    rgb = np.asarray(thumb.convert("RGB"))
     paper = paper_mask(path, rgb.shape[:2])
-    m = measure(rgb, paper=paper)
-    gain, off = solve_levels(rgb, m, white_t, black_t, paper=paper)
-
-    corrected = to_srgb(soft_shoulder(np.clip(to_linear(rgb) * gain + off, 0, None)))
-    after = measure(corrected, paper=paper)
+    m = measure(rgb.astype(np.float32), paper=paper)
+    gain, off, after = _solve_and_measure(rgb, m, white_t, black_t, paper=paper)
 
     r.stats = dict(
         white_before=np.round(to_srgb(m.white), 1).tolist(),
@@ -1736,8 +1782,8 @@ def _crop_single(img: np.ndarray, det: Detection, r: Result, args) -> np.ndarray
     return crop
 
 
-def _level_multi(path, rgb8: np.ndarray, img: np.ndarray, det: Detection,
-                 near_miss: bool, r: Result, args) -> np.ndarray:
+def _level_multi(dets: list[Detection], rgb8: np.ndarray, img: np.ndarray,
+                 det: Detection, near_miss: bool, r: Result, args) -> np.ndarray:
     """Level, turn and crop a photo that isn't confidently one print.
 
     Several prints, or one blob whose shape is nowhere near a single card (two
@@ -1770,7 +1816,7 @@ def _level_multi(path, rgb8: np.ndarray, img: np.ndarray, det: Detection,
     # -- and every near-miss in this library turned out to be the latter.
     # Cropping costs little if the guess is wrong: a levelled frame around one
     # card, not a mangled one.
-    aligned = align_multi(img, detect_all_prints(path), turn=turn)
+    aligned = align_multi(img, dets, turn=turn)
     if aligned is not None:
         img, align_stats = aligned
         if not near_miss:
@@ -1792,22 +1838,39 @@ def _level_multi(path, rgb8: np.ndarray, img: np.ndarray, det: Detection,
     return img
 
 
-def _frame(path, rgb8: np.ndarray, img: np.ndarray, r: Result, args) -> np.ndarray:
-    """The geometry half of pass 2: decide what the photo holds and crop to it."""
-    if args.no_crop:
+@dataclass
+class Geometry:
+    """What the detectors made of one photo. Found in pass 1, while its decoded
+    frame is at hand, and small enough to carry over to pass 2."""
+    det: Detection
+    verdict: str
+    windows: int | None
+    dets: list                       # detect_all_prints; empty for a single
+
+
+def _find_geometry(path, args) -> Geometry:
+    det = detect_print(path)
+    verdict, windows = classify(det, args), None
+    if verdict != "multi":
+        windows = count_windows(path)
+        if windows is not None:
+            verdict = classify(det, args, windows)
+    return Geometry(det, verdict, windows,
+                    [] if verdict == "single" else detect_all_prints(path))
+
+
+def _frame(geo: Geometry | None, rgb8: np.ndarray, img: np.ndarray, r: Result,
+           args) -> np.ndarray:
+    """The geometry half of pass 2: crop to what the photo was found to hold."""
+    if geo is None:
         r.kind = "nocrop"
         return img
-    det = detect_print(path)
-    verdict = classify(det, args)
-    if verdict != "multi":
-        wins = count_windows(path)
-        if wins is not None:
-            r.stats["windows"] = wins
-            verdict = classify(det, args, wins)
-    if verdict == "single":
+    if geo.windows is not None:
+        r.stats["windows"] = geo.windows
+    if geo.verdict == "single":
         # the glare-trimmed fit, if that is what got it accepted
-        return _crop_single(img, single_fit(det, args)[1], r, args)
-    return _level_multi(path, rgb8, img, det, verdict == "single?", r, args)
+        return _crop_single(img, single_fit(geo.det, args)[1], r, args)
+    return _level_multi(geo.dets, rgb8, img, geo.det, geo.verdict == "single?", r, args)
 
 
 def _save(path, img: np.ndarray, r: Result, good_dir, review_dir, quality) -> str:
@@ -1825,7 +1888,50 @@ def _save(path, img: np.ndarray, r: Result, good_dir, review_dir, quality) -> st
     return os.path.basename(dest_dir)
 
 
+def _measure_job(job):
+    """Pass 1 for one photo, in whichever process it lands. The Result goes back
+    with the answer: a worker fills in its own copy."""
+    global _MEMO
+    path, r, find, white_t, black_t, args = job
+    _MEMO = {}
+    try:
+        gain, off, desk = _measure_file(path, r, white_t, black_t, args.max_gain)
+        return r, gain, off, desk, _find_geometry(path, args) if find else None
+    finally:
+        _MEMO = None
+
+
+def _finish_job(job):
+    """Pass 2 for one photo: colour, crop, save. Returns its Result and folder."""
+    path, r, geo, levels, good_dir, review_dir, args = job
+    rgb8 = np.asarray(Image.open(path).convert("RGB"))
+    img = cv2.cvtColor(apply(rgb8, *levels), cv2.COLOR_RGB2BGR)
+    img = _frame(geo, rgb8, img, r, args)
+    return r, _save(path, img, r, good_dir, review_dir, args.quality)
+
+
 def run(args) -> int:
+    """_run, over as many processes as --jobs allows. Photos only meet at the desk
+    median, so everything either side of it can run side by side."""
+    if args.jobs <= 1:
+        return _run(args, map)
+    # spawn on every platform: forking a process that already holds OpenCV's
+    # threads can hang. One OpenCV thread each, or the workers fight over cores.
+    pool = ProcessPoolExecutor(args.jobs, multiprocessing.get_context("spawn"),
+                               initializer=cv2.setNumThreads, initargs=(1,))
+
+    def pmap(fn, work):
+        # starting workers costs more than one photo does
+        return pool.map(fn, work) if len(work) > 1 else map(fn, work)
+
+    try:
+        return _run(args, pmap)
+    finally:
+        # after an error, don't sit through the rest of the batch before saying so
+        pool.shutdown(cancel_futures=True)
+
+
+def _run(args, pmap) -> int:
     """Two passes over a folder: measure everything, because the desk target is
     folder-wide, then correct, frame and save each photo."""
     src = args.folder
@@ -1865,12 +1971,16 @@ def run(args) -> int:
             r.stats = dict(white_before=white_before, black_before=black_before,
                            gain=gain.tolist(), clipped_pct=clipped_pct,
                            desk=desk.tolist() if desk is not None else None)
-        else:
-            gain, off, desk = _measure_file(os.path.join(src, name), r,
-                                            white_t, black_t, args.max_gain)
-            solved[name] = (gain, off)
+            if desk is not None:
+                desks[name] = desk
+    crop = not (args.no_crop or args.dry_run)
+    for r, gain, off, desk, geo in pmap(_measure_job, [
+            (os.path.join(src, name), results[name], crop and name not in already_done,
+             white_t, black_t, args) for name in files if name not in cached]):
+        results[r.name] = r
+        solved[r.name] = (gain, off, geo)
         if desk is not None:
-            desks[name] = desk
+            desks[r.name] = desk
 
     target_u, foreign = _desk_target(desks, white_t, black_t, args)
     for name, r in results.items():
@@ -1886,6 +1996,23 @@ def run(args) -> int:
     os.makedirs(review_dir, exist_ok=True)
 
     # -- pass 2: apply, crop, orient ---------------------------------------
+    # Fetched here, once, so that the workers don't race to download it
+    if not args.no_reorient and any(
+            geo is not None and geo.verdict != "single" for _, _, geo in solved.values()):
+        _face_model_path()
+
+    work = []
+    for name in files:
+        if name in already_done:
+            continue
+        gain, off, geo = solved[name]
+        gamma = None
+        if target_u is not None and name in desks and name not in foreign:
+            gamma = desk_gamma(desks[name], target_u, white_t, black_t, args.desk_strength)
+        work.append((os.path.join(src, name), results[name], geo,
+                     (gain, off, gamma, white_t, black_t), good_dir, review_dir, args))
+
+    finished = iter(pmap(_finish_job, work))
     for name, r in results.items():
         if name in already_done:
             _carry_forward(r, prior.get(name))
@@ -1893,16 +2020,8 @@ def run(args) -> int:
                   "(unchanged, already processed)", flush=True)
             continue
 
-        path = os.path.join(src, name)
-        gain, off = solved[name]
-        gamma = None
-        if target_u is not None and name in desks and name not in foreign:
-            gamma = desk_gamma(desks[name], target_u, white_t, black_t, args.desk_strength)
-
-        rgb8 = np.asarray(Image.open(path).convert("RGB"))
-        img = cv2.cvtColor(apply(rgb8, gain, off, gamma, white_t, black_t), cv2.COLOR_RGB2BGR)
-        img = _frame(path, rgb8, img, r, args)
-        dest = _save(path, img, r, good_dir, review_dir, args.quality)
+        r, dest = next(finished)
+        results[name] = r
         print(f"  {name:<34} {r.kind:<7} -> {dest:<8} {'; '.join(r.flags) or 'ok'}", flush=True)
 
     _write_report(report, files, results)
@@ -2067,6 +2186,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="reprocess every file, even ones already in balanced/ or review/ "
                         "(default: skip them and reuse their last result -- the expensive "
                         "part is the full-resolution colour pass, not detection)")
+    p.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1),
+                   help="photos to work on at once; the output is the same for any "
+                        "value, so lower it only to leave the computer free")
     p.add_argument("--aspect-lo", type=float, default=1.53, help="reject fits below this")
     p.add_argument("--aspect-hi", type=float, default=1.64, help="reject fits above this")
     p.add_argument("--min-fill", type=float, default=0.93,

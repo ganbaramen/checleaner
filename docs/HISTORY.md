@@ -2149,6 +2149,22 @@ sweep over 340 photos turned up a third, `154128792`, a lone card on a pale desk
 been passing as a multi-print photo since November (1.590 / 0.992). No other verdict or
 crop corner changed. `docs/PIPELINE.md` § 3.
 
+## 2026-12-26 — About ten times faster, same bytes
+
+A full `--force` run over the 254 photos in `chekis/main/` took 1 min 48 s on an M1 Pro,
+2 min 43 s with other heavy work running. The code before it took 5.0–5.7 s a photo on
+samples of 8 and 24, so an estimated 21–24 minutes for the same batch. Three changes:
+
+- **The colour curve is looked up, not computed.** It was 61% of the time, evaluating
+  the same 256 values per channel across 12 megapixels (`_curve`).
+- **Each photo is decoded once for detection**, not up to four times, and each of its
+  two segmentations is made once. Geometry is therefore found in pass 1.
+- **Photos run side by side** (`--jobs`, default 8). A run of three gains only about 4x.
+
+Checked by byte-comparing every output and `report.csv` against the previous code's, over
+all three folders. A photo with no print in it used to stop the run; it is now balanced
+and left whole.
+
 ## Known unfixable, so nobody re-litigates them
 
 - **Blown white references.** Where the paper is already clipped in the original
