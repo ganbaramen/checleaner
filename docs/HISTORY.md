@@ -2254,6 +2254,40 @@ because the levelling reads the corrected frame, and one card back (`035651788`)
 cropped where it was left whole. `082648513` gained a "desk still on the top edge"
 warning that is false: its crop is the same, and the dark there is pink marker.
 
+## 2026-12-26 — The merge tools about ten times faster, the tests about five
+
+Old and new run in turn on a Mac busy with other work; seconds, reading and writing the
+photos left out for the tools.
+
+| | before | after |
+|---|---|---|
+| focusmerge, 5 shots | 14.3 | 1.4 |
+| glaremerge, 3 shots (`20261224_set2`) | 24.2 | 2.9 |
+| glaremerge, 5 shots (`20261225_set1`) | 55.3 | 3.9 |
+| `test_glaremerge.py` | 291 | 32 |
+| `test_webfocus.py` | 20 | 5 |
+| `test_pipeline.py` | 26 | 12 |
+| `test_web.py` | 29 | 21 |
+| `test_focusmerge.py` | 15 | 10 |
+
+Most of it was memory: full-size float frames, several per shot, on a machine with none
+to spare. Shots are now held as 8-bit pixels with the map they were resampled through,
+and blended a strip at a time. The rest is matching on a 2048 px copy, one cubic
+resample where there were two or three Lanczos ones, and blurs done on small grids. The
+test runner uses several processes; the glaremerge suite only three, since six ran out
+of memory and took longer.
+
+**Not the same bytes.** Over the seven glare layouts and the five-shot focus set the
+mean difference is 0.6–1.8 levels of 255, with no shift in brightness and slightly more
+detail. The worst spots of each were looked at side by side. One is worse:
+in `20261226_set2` glitter now lies over a pink caption. Two shots nearly tie there, and
+the old version chose the clean one only because two specks in the other happened to pass
+for glare. One is better: a grey patch in a picture of the same layout is gone. The
+merges already adopted were not redone.
+
+- Shrinking further, to 1200–1640 px, let unrelated layouts through with 70–145 inliers.
+- The first fast version called a still print moved (`152242224`): see `REFIT_PX`.
+
 ## Known unfixable, so nobody re-litigates them
 
 - **Blown white references.** Where the paper is already clipped in the original

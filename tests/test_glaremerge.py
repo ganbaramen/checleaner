@@ -27,6 +27,7 @@ sys.path.insert(0, os.path.join(REPO, "tests"))
 
 from checleaner import to_linear, to_srgb
 from tools import glaremerge as gm
+from tools.focusmerge import linear_table, to_srgb8
 from _harness import skip, run_tests
 from test_focusmerge import _cards, CARD_W, CARD_H, GAP
 
@@ -52,14 +53,14 @@ def _tilt(shape, pitch=0.0, yaw=0.0, roll=0.0):
 def _shoot(scene, H=None, streaks=(), dark=(), gain=1.0):
     """Photograph the scene. `streaks` and `dark` are (x, y, rx, ry, strength)
     ellipses in *scene* coordinates: added light, and light held back."""
-    lin = to_linear(scene).astype(np.float32) * gain
+    lin = cv2.LUT(scene, linear_table()) * np.float32(gain)
     for spots, sign in ((streaks, 1), (dark, -1)):
         for x, y, rx, ry, s in spots:
             m = np.zeros(scene.shape[:2], np.float32)
             cv2.ellipse(m, (x, y), (rx, ry), 20, 0, 360, 1.0, -1)
             m = cv2.GaussianBlur(m, (0, 0), 2)[..., None]
             lin = lin + s * m if sign > 0 else lin * (1 - s * m)
-    img = to_srgb(np.clip(lin, 0, 1)).round().astype(np.uint8)
+    img = to_srgb8(lin)
     return img if H is None else cv2.warpPerspective(
         img, H, img.shape[1::-1], flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REPLICATE)
 
@@ -511,4 +512,4 @@ def test_real_set_two():
 
 
 if __name__ == "__main__":
-    sys.exit(run_tests(globals()))
+    sys.exit(run_tests(globals(), shared=[("_three_glaring",)], jobs=3))

@@ -117,7 +117,9 @@ python3 tools/webdetect.py --serve <files…>              # over http, not file
 
 ### Tests
 
-`python3 tests/test_<name>.py` or `pytest tests/`. Run the matching suite after any
+`python3 tests/test_<name>.py` or `pytest tests/`. The first is several times faster:
+it runs tests side by side (`-j`), and takes parts of names to run only those. Run one
+suite at a time, they are sized to fill the computer. Run the matching suite after any
 change to the maths, not just the geometry. Fixtures are synthetic, because the
 real photos are personal and gitignored; an opt-in tier also asserts on
 `chekis/main/` when it is present and skips otherwise.

@@ -29,7 +29,10 @@ quietly produce a mangled photo -- see `_moved_tiles`.
 import os
 import sys
 import argparse
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import cached_property
 
 import cv2
 import numpy as np
@@ -44,9 +47,18 @@ from checleaner import to_linear, to_srgb, _copy_exif
 # EXIF is only spliced onto the JPEG ones; the rest simply don't carry it.
 WRITABLE = {".jpg", ".jpeg", ".jpe", ".png", ".webp", ".tif", ".tiff", ".bmp"}
 
-SIFT_FEATURES = 8000
+SIFT_FEATURES = 4000
+# Keypoints are found on a copy this long at most. SIFT starts by doubling the
+# image, so on a 12 MP frame it was spending most of its time on detail finer than
+# the sensor records. The fit averages thousands of points, and what little it loses
+# is well inside the residual refine_field() measures at full size afterwards.
+MATCH_SIZE = 2048
 MATCH_RATIO = 0.75          # Lowe's ratio; 2530 of 8000 survive it on the real pair
 RANSAC_PX = 3.0
+# Prints lying on each other are at several heights, and RANSAC settles on whichever
+# has the most points. The view is then refitted to everything this near it, so that
+# seen from the side no print is left further off than glaremerge's flow can reach.
+REFIT_PX = 15.0
 # Below this many inliers the homography is a guess, not a measurement. The real
 # pair reaches 1996; a genuinely different layout should not come close.
 MIN_INLIERS = 60
@@ -80,6 +92,17 @@ BLEND_SIGMA = 25.0          # blur on the decision, not on the image: no seam ca
 BLEND_SHARPNESS = 12.0      # how decisively the better frame wins a tie
 
 
+# Nothing decided below varies faster than GAIN_BLUR or BLEND_SIGMA, so those two
+# steps run on a grid this much coarser. Detail is still *measured* at full size:
+# defocus does not survive a downscale.
+COARSE = 4
+
+# Whole frames at once: each holds full-size maps, so this is a limit on memory, not
+# on cores.
+FRAMES_AT_ONCE = 6
+_LEAF = ThreadPoolExecutor(os.cpu_count())   # for work that never waits on other work
+
+
 @dataclass
 class FrameReport:
     """What happened to one input frame. Printed per file, and asserted on."""
@@ -95,6 +118,75 @@ class FrameReport:
     failed: str = ""           # non-empty means the frame was left out
 
 
+def _in_strips(fn, height: int, rows: int = 120) -> None:
+    """Run fn(slice of rows) over a frame on every core. numpy itself uses one, and
+    a strip stays in cache where a 12 MP float frame does not: making those was half
+    the time on a computer short of memory. 120 divides by every scale in use."""
+    list(_LEAF.map(lambda y: fn(slice(y, min(y + rows, height))), range(0, height, rows)))
+
+
+def shrink(x: np.ndarray, k: int, interp=cv2.INTER_AREA) -> np.ndarray:
+    """A copy exactly `k` times smaller, the last row and column padded out to fill.
+    cv2 averages whole pixels ten times faster than fractions of them."""
+    if k == 1:
+        return x
+    h, w = x.shape[:2]
+    if h % k or w % k:
+        x = cv2.copyMakeBorder(x, 0, -h % k, 0, -w % k, cv2.BORDER_REPLICATE)
+    return cv2.resize(x, (x.shape[1] // k, x.shape[0] // k), interpolation=interp)
+
+
+def enlarge(x: np.ndarray, k: int, shape: tuple) -> np.ndarray:
+    """Undo shrink(), for a map with no detail to have lost."""
+    if k == 1:
+        return x
+    return cv2.resize(x, None, fx=k, fy=k, interpolation=cv2.INTER_LINEAR)[:shape[0], :shape[1]]
+
+
+def enlarge_rows(x: np.ndarray, k: int, rows: slice, width: int) -> np.ndarray:
+    """Just those rows of enlarge(x, k, ...), which start on a multiple of `k`."""
+    if k == 1:
+        return x[rows]
+    top = max(rows.start // k - 1, 0)          # one more each side to interpolate from
+    part = cv2.resize(x[top:-(-rows.stop // k) + 1], None, fx=k, fy=k,
+                      interpolation=cv2.INTER_LINEAR)
+    return part[rows.start - top * k:rows.stop - top * k, :width]
+
+
+def shrink_linear(img: np.ndarray, table: np.ndarray, k: int, measure=None,
+                  margin: int = 0) -> np.ndarray:
+    """shrink() of a photo in linear light, or of `measure` of it, without ever holding
+    that at full size. `measure` sees `margin` rows more on each side than it answers for."""
+    h, w = img.shape[:2]
+    out = np.empty((-(-h // k), -(-w // k)) + (() if measure else (3,)), np.float32)
+
+    def strip(s):
+        top = max(s.start - margin, 0)
+        x = cv2.LUT(img[top:s.stop + margin], table)
+        if measure:
+            x = measure(x)[s.start - top:s.stop - top]
+        out[s.start // k:-(-s.stop // k)] = shrink(x, k)
+    _in_strips(strip, h)
+    return out
+
+
+def linear_table(gains=(1.0, 1.0, 1.0)) -> np.ndarray:
+    """to_linear() as a lookup table, times a gain per channel. A photo has only 256
+    values to convert, so this is the same answer without 36 million powers."""
+    ramp = to_linear(np.arange(256, dtype=np.uint8))
+    return np.stack([ramp * g for g in gains], -1).reshape(1, 256, 3)
+
+
+def to_srgb8(lin: np.ndarray) -> np.ndarray:
+    """to_srgb() rounded to 8 bits, on every core."""
+    out = np.empty(lin.shape, np.uint8)
+
+    def strip(s):
+        out[s] = to_srgb(lin[s]).round()
+    _in_strips(strip, len(lin))
+    return out
+
+
 # -------------------------------------------------------------------- sharpness
 
 def sharpness(lin_bgr: np.ndarray, win: int = SHARP_WIN) -> np.ndarray:
@@ -105,33 +197,94 @@ def sharpness(lin_bgr: np.ndarray, win: int = SHARP_WIN) -> np.ndarray:
     and without the log the brighter frame wins everywhere on brightness alone --
     which is not what "in focus" means.
     """
-    g = np.log(np.maximum(cv2.cvtColor(lin_bgr, cv2.COLOR_BGR2GRAY), 1e-4))
+    return cv2.boxFilter(_detail(lin_bgr), -1, (win, win))
+
+
+DETAIL_REACH = 8            # px; how far _detail() looks
+
+
+def _detail(lin_bgr: np.ndarray) -> np.ndarray:
+    """sharpness() before it is averaged over a neighbourhood."""
+    g = cv2.log(cv2.max(cv2.cvtColor(lin_bgr, cv2.COLOR_BGR2GRAY), 1e-4))
     lap = cv2.Laplacian(cv2.GaussianBlur(g, (0, 0), 1.0), cv2.CV_32F, ksize=3)
-    return cv2.boxFilter(lap * lap, -1, (win, win))
+    return cv2.multiply(lap, lap)
 
 
 # ------------------------------------------------------------------- alignment
 
-def _homography(ref_gray: np.ndarray, gray: np.ndarray):
+# One at a time: it uses every core by itself, and takes 600 MB while it does.
+_SIFT = threading.Lock()
+
+
+def find_features(bgr: np.ndarray):
+    """SIFT keypoints as (N x 2 positions in full-size px, descriptors)."""
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    k = -(-max(gray.shape) // MATCH_SIZE)
+    gray = shrink(gray, k)
+    with _SIFT:
+        kp, d = cv2.SIFT_create(nfeatures=SIFT_FEATURES).detectAndCompute(gray, None)
+    # pixel centres, not corners: half a pixel at each scale
+    return (np.float32([p.pt for p in kp]).reshape(-1, 2) + 0.5) * k - 0.5, d
+
+
+class Reference:
+    """The frame the others are lined up on, with what every one of them needs from
+    it worked out once instead of once per frame."""
+
+    def __init__(self, bgr: np.ndarray, valid: np.ndarray = None, features=None):
+        self.bgr, self.valid = bgr, valid
+        self.gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        if features is not None:
+            self.features = features
+
+    @cached_property
+    def features(self):
+        return find_features(self.bgr)
+
+    @cached_property
+    def tone(self):
+        return _tone(self.bgr)
+
+
+def _tone(bgr: np.ndarray) -> np.ndarray:
+    """A frame's linear colour with everything finer than GAIN_BLUR gone."""
+    return cv2.GaussianBlur(shrink_linear(bgr, linear_table(), COARSE), (0, 0), GAIN_BLUR / COARSE)
+
+
+def _homography(ref_features, features):
     """SIFT + RANSAC. A homography is the exact model here -- the prints all lie
     on one plane -- so this is a fit, not an approximation, and its inlier count
     doubles as the "is this the same layout at all?" test."""
-    sift = cv2.SIFT_create(nfeatures=SIFT_FEATURES)
-    kr, dr = sift.detectAndCompute(ref_gray, None)
-    k, d = sift.detectAndCompute(gray, None)
+    (kr, dr), (k, d) = ref_features, features
     if dr is None or d is None or len(k) < 2 or len(kr) < 2:
         return None, 0, 0, 0.0
     pairs = cv2.BFMatcher().knnMatch(d, dr, k=2)
-    good = [m for m, n in pairs if m.distance < MATCH_RATIO * n.distance]
+    # One match per reference point, the nearest. Out of focus, points by the hundred
+    # look like the same corner of a card, and if they may all claim it they agree
+    # with each other on a view that squashes the frame into that corner.
+    best = {}
+    for m, n in pairs:
+        if m.distance < MATCH_RATIO * n.distance and (
+                m.trainIdx not in best or m.distance < best[m.trainIdx].distance):
+            best[m.trainIdx] = m
+    good = list(best.values())
     if len(good) < 4:
         return None, len(good), 0, 0.0
-    src = np.float32([k[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
-    dst = np.float32([kr[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
+    src = k[[m.queryIdx for m in good]].reshape(-1, 1, 2)
+    dst = kr[[m.trainIdx for m in good]].reshape(-1, 1, 2)
     H, mask = cv2.findHomography(src, dst, cv2.RANSAC, RANSAC_PX)
     if H is None:
         return None, len(good), 0, 0.0
     inl = mask.ravel().astype(bool)
-    res = np.linalg.norm(cv2.perspectiveTransform(src, H) - dst, axis=2).ravel()[inl]
+
+    def misses(H):
+        return np.linalg.norm(cv2.perspectiveTransform(src, H) - dst, axis=2).ravel()
+    if inl.sum() >= MIN_INLIERS:
+        near = misses(H) < REFIT_PX
+        H = cv2.findHomography(src[near], dst[near], 0)[0]
+        if H is None:
+            return None, len(good), 0, 0.0
+    res = misses(H)[inl]
     return H, len(good), int(inl.sum()), float(np.median(res)) if inl.any() else 0.0
 
 
@@ -152,17 +305,19 @@ def _tile_shifts(ref_gray: np.ndarray, gray: np.ndarray, tiles: int,
     d = np.zeros((tiles, tiles, 2), np.float32)
     ok = np.zeros((tiles, tiles), bool)
     win = cv2.createHanningWindow((tw, th), cv2.CV_32F)
-    for i in range(tiles):
-        for j in range(tiles):
-            sl = (slice(i * th, i * th + th), slice(j * tw, j * tw + tw))
-            a = ref_gray[sl]
-            b = gray[sl]
-            if a.std() < REFINE_MIN_STD or (valid is not None and not valid[sl].all()):
-                continue
-            (dx, dy), resp = cv2.phaseCorrelate(a, b, win)
-            if resp < REFINE_RESP or max(abs(dx), abs(dy)) > SHIFT_MAX:
-                continue
-            d[i, j], ok[i, j] = (dx, dy), True
+
+    def measure(ij):
+        i, j = ij
+        sl = (slice(i * th, i * th + th), slice(j * tw, j * tw + tw))
+        a = ref_gray[sl].astype(np.float32)
+        b = gray[sl].astype(np.float32)
+        if a.std() < REFINE_MIN_STD or (valid is not None and not valid[sl].all()):
+            return
+        (dx, dy), resp = cv2.phaseCorrelate(a, b, win)
+        if resp < REFINE_RESP or max(abs(dx), abs(dy)) > SHIFT_MAX:
+            return
+        d[i, j], ok[i, j] = (dx, dy), True
+    list(_LEAF.map(measure, np.ndindex(tiles, tiles)))
     return d, ok, (th, tw)
 
 
@@ -244,13 +399,62 @@ def refine_field(ref_gray: np.ndarray, gray: np.ndarray, tiles: int = REFINE_TIL
         return None, 0.0, []
     moved, off = _moved_tiles(d, ok)
     field = _smooth_field(d, ok & ~moved)
-    fx = cv2.resize(field[:, :, 0], (w, h), interpolation=cv2.INTER_CUBIC)
-    fy = cv2.resize(field[:, :, 1], (w, h), interpolation=cv2.INTER_CUBIC)
-    gx, gy = np.meshgrid(np.arange(w, dtype=np.float32),
-                         np.arange(h, dtype=np.float32))
+    x, y = map_nodes(h, w)
+    f = sample_at(field, x, y, tiles / w, tiles / h, cv2.INTER_CUBIC)
     regions = [(int(j * tw), int(i * th), tw, th, float(off[i, j]))
                for i, j in zip(*np.where(moved))]
-    return (gx + fx, gy + fy), float(np.hypot(field[..., 0], field[..., 1]).max()), regions
+    return (x + f[..., 0], y + f[..., 1]), float(np.hypot(field[..., 0], field[..., 1]).max()), regions
+
+
+# A map says where in one picture each pixel of another comes from. Everything that
+# goes into one is smooth, so it is kept at a node every COARSE pixels and only drawn
+# out to full size in resample(). The nodes run on past the frame by MAP_PAD, which
+# keeps its edges interpolated and gives glaremerge's flow somewhere to reach.
+MAP_PAD = 6
+
+
+def map_nodes(h: int, w: int) -> tuple:
+    """Where the nodes of a map over an h x w frame sit, in its pixels: (x, y)."""
+    def along(n):
+        return ((np.arange(-MAP_PAD, -(-n // COARSE) + MAP_PAD, dtype=np.float32) + 0.5)
+                * COARSE - 0.5)
+    return tuple(np.meshgrid(along(w), along(h)))
+
+
+def sample_at(small: np.ndarray, x, y, kx: float, ky: float, interp=cv2.INTER_LINEAR):
+    """Read a smaller copy of a frame, `kx` by `ky` its size, at full-size positions."""
+    return cv2.remap(small, (x + 0.5) * kx - 0.5, (y + 0.5) * ky - 0.5, interp,
+                     borderMode=cv2.BORDER_REPLICATE)
+
+
+def _through(H: np.ndarray, field: tuple) -> tuple:
+    """The refinement and the homography as one map into the photo as shot, so that
+    it is resampled once. Resampling is what softens: once with a cubic keeps slightly
+    more detail than warping and then correcting did, each with Lanczos, and takes a
+    tenth of the time."""
+    x, y = field
+    A = np.linalg.inv(H).astype(np.float32)
+    u, v, t = (row[0] * x + row[1] * y + row[2] for row in A / A[2, 2])
+    ahead = t > 1e-6                   # the rest is behind the camera, so nowhere
+    t = np.where(ahead, t, 1)
+    return np.where(ahead, u / t, -1), np.where(ahead, v / t, -1)
+
+
+def resample(img: np.ndarray, where: tuple, shape: tuple):
+    """The photo seen through a map: (frame, where the map lands inside the photo)."""
+    h, w = img.shape[:2]
+    H, W = shape
+    pad = MAP_PAD * COARSE
+    out, valid = np.empty((H, W, 3), np.uint8), np.empty((H, W), bool)
+
+    def strip(s):
+        x, y = (enlarge_rows(m, COARSE, slice(s.start + pad, s.stop + pad), W + pad)[:, pad:]
+                for m in where)
+        out[s] = cv2.remap(img, x, y, cv2.INTER_CUBIC)
+        # a pixel in from the edge, so the cubic never reaches past it into black
+        valid[s] = (x >= 1) & (x <= w - 3) & (y >= 1) & (y <= h - 3)
+    _in_strips(strip, H)
+    return out, valid
 
 
 def _plausible(H: np.ndarray, shape, ref_shape) -> bool:
@@ -273,7 +477,7 @@ def _plausible(H: np.ndarray, shape, ref_shape) -> bool:
     return 1 / MAX_ZOOM < zoom < MAX_ZOOM
 
 
-def align(ref_bgr: np.ndarray, img_bgr: np.ndarray, name: str = "",
+def align(ref, img_bgr: np.ndarray, name: str = "",
           refine: bool = True, ref_valid: np.ndarray = None):
     """Put one frame into the reference's pixel grid, in linear light.
 
@@ -282,53 +486,54 @@ def align(ref_bgr: np.ndarray, img_bgr: np.ndarray, name: str = "",
     done in linear light like every other colour operation here, and over the
     overlap only, excluding crushed and clipped pixels which carry no ratio.
 
+    `ref` is a frame, or a `Reference` when several are to be aligned to one.
     `ref_valid` marks the part of the reference that is photograph. It matters
     only when the reference has itself been warped (glaremerge straightens it
     first): correlating a frame against the blank corners that opens up gives an
     arbitrary shift, the same trap `_tile_shifts` avoids on the other side.
     """
+    if not isinstance(ref, Reference):
+        ref = Reference(ref, ref_valid)
+    warped, valid, _, rep = register(ref, img_bgr, name, refine)
+    if rep.failed:
+        return None, None, rep
+    return cv2.LUT(warped, linear_table(rep.gains)), valid, rep
+
+
+def register(ref: Reference, img_bgr: np.ndarray, name: str, refine: bool = True,
+             features=None):
+    """align(), stopping short of linear light: (8-bit frame, valid, map, report). Its
+    gains are in the report. A quarter of the memory, for callers that hold several,
+    and the map lets glaremerge move a frame again without resampling it twice."""
     rep = FrameReport(name=name)
-    h, w = ref_bgr.shape[:2]
-    ref_gray = cv2.cvtColor(ref_bgr, cv2.COLOR_BGR2GRAY)
-    H, matches, inliers, reproj = _homography(ref_gray, cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY))
-    rep.matches, rep.inliers, rep.reproj = matches, inliers, reproj
-    if H is None or inliers < MIN_INLIERS:
-        rep.failed = (f"only {inliers} inliers from {matches} matches "
+    h, w = ref.gray.shape
+    H, rep.matches, rep.inliers, rep.reproj = _homography(
+        ref.features, features or find_features(img_bgr))
+    if H is None or rep.inliers < MIN_INLIERS:
+        rep.failed = (f"only {rep.inliers} inliers from {rep.matches} matches "
                       f"(need {MIN_INLIERS}) -- is this the same layout?")
-        return None, None, rep
+        return None, None, None, rep
 
-    if not _plausible(H, img_bgr.shape, ref_bgr.shape):
-        rep.failed = (f"{inliers} matches agree on a view no camera could have had "
+    if not _plausible(H, img_bgr.shape, ref.bgr.shape):
+        rep.failed = (f"{rep.inliers} matches agree on a view no camera could have had "
                       f"-- too blurred, or not the same layout?")
-        return None, None, rep
+        return None, None, None, rep
 
-    warped = cv2.warpPerspective(img_bgr, H, (w, h), flags=cv2.INTER_LANCZOS4)
+    gray = cv2.warpPerspective(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY), H, (w, h),
+                               flags=cv2.INTER_CUBIC)
     valid = cv2.warpPerspective(np.ones(img_bgr.shape[:2], np.uint8), H, (w, h)) > 0
-    both = valid if ref_valid is None else valid & ref_valid
-    field, rep.residual, rep.moved = refine_field(
-        ref_gray.astype(np.float32),
-        cv2.cvtColor(warped, cv2.COLOR_BGR2GRAY).astype(np.float32), valid=both)
+    both = valid if ref.valid is None else valid & ref.valid
+    field, residual, rep.moved = refine_field(ref.gray, gray, valid=both)
     # The movement check is measured either way: --no-refine turns off the
     # correction, not the warning.
     if refine and field is not None:
-        warped = cv2.remap(warped, field[0], field[1], cv2.INTER_LANCZOS4)
-        valid = cv2.remap(valid.astype(np.uint8), field[0], field[1],
-                          cv2.INTER_NEAREST) > 0
-        both = valid if ref_valid is None else valid & ref_valid
-    elif not refine:
-        rep.residual = 0.0
+        rep.residual = residual
+    else:
+        field = map_nodes(h, w)
+    where = _through(H, field)
+    warped, valid = resample(img_bgr, where, (h, w))
+    both = valid if ref.valid is None else valid & ref.valid
 
-    lin = to_linear(warped)
-    ref_lin = to_linear(ref_bgr)
-    # A pixel crushed or clipped in *either* frame carries no ratio: one the
-    # brighter frame clipped but the reference didn't reads as "this frame is
-    # darker here" when it is only flat. Worth 3 points of gain back when the fit
-    # ran on the pixels; with the low-pass below it measures as nothing, on a
-    # fixture whose middle 36% is deliberately blown. Kept because it is correct
-    # and free, not because it is currently doing work.
-    warped_gray = cv2.cvtColor(warped, cv2.COLOR_BGR2GRAY)
-    usable = (both & (ref_gray > 8) & (ref_gray < 248)
-              & (warped_gray > 8) & (warped_gray < 248))
     # Fit the ratio on low-passed copies. Straight least squares on the pixels
     # is biased by exactly the thing this tool exists for: where the reference is
     # sharp and this frame is soft the ratio reads high, where it is the other way
@@ -337,16 +542,22 @@ def align(ref_bgr: np.ndarray, img_bgr: np.ndarray, name: str = "",
     # known 1.06 stop between the frames that came out as 0.904 instead of 0.943.
     # Past the defocus scale both frames carry the same picture, so blurring first
     # leaves only the tone difference the gain is meant to describe.
-    a_lp = cv2.GaussianBlur(ref_lin, (0, 0), GAIN_BLUR)
-    b_lp = cv2.GaussianBlur(lin, (0, 0), GAIN_BLUR)
-    gains = []
-    for c in range(3):
-        a, b = a_lp[:, :, c][usable], b_lp[:, :, c][usable]
-        g = float((a * b).sum() / max((b * b).sum(), 1e-9))
-        lin[:, :, c] *= g
-        gains.append(g)
-    rep.gains = tuple(gains)
-    return lin, valid, rep
+    a_lp, b_lp = ref.tone, _tone(warped)
+
+    def sample(x):
+        return shrink(x, COARSE, cv2.INTER_NEAREST)
+    # A pixel crushed or clipped in *either* frame carries no ratio: one the
+    # brighter frame clipped but the reference didn't reads as "this frame is
+    # darker here" when it is only flat. Worth 3 points of gain back when the fit
+    # ran on the pixels; with the low-pass above it measures as nothing, on a
+    # fixture whose middle 36% is deliberately blown. Kept because it is correct
+    # and free, not because it is currently doing work.
+    ref_gray, warped_gray = sample(ref.gray), cv2.cvtColor(sample(warped), cv2.COLOR_BGR2GRAY)
+    usable = ((sample(both.astype(np.uint8)) > 0) & (ref_gray > 8) & (ref_gray < 248)
+              & (warped_gray > 8) & (warped_gray < 248))
+    a, b = a_lp[usable].astype(np.float64), b_lp[usable].astype(np.float64)
+    rep.gains = tuple(float(g) for g in (a * b).sum(0) / np.maximum((b * b).sum(0), 1e-9))
+    return warped, valid, where, rep
 
 
 # ---------------------------------------------------------------------- merge
@@ -366,12 +577,26 @@ def blend_weights(lins: list, valids: list) -> np.ndarray:
     a property of the region, not of grain, or two frames' noise and whatever
     sub-pixel misalignment remains get interleaved at pixel scale.
     """
-    V = np.stack(valids)
-    S = np.stack([sharpness(l) for l in lins])
-    S[~V] = 0
-    L = np.stack([cv2.GaussianBlur(np.log(s + 1e-6), (0, 0), BLEND_SIGMA) for s in S])
-    W = np.exp((L - L.max(0)) * BLEND_SHARPNESS)
-    W[~V] = 0
+    return _weights([_leaning(shrink(_detail(l), COARSE), v) for l, v in zip(lins, valids)],
+                    valids, slice(0, len(valids[0])))
+
+
+def _leaning(s: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """How sharp a frame is around each spot, as the blurred log the softmax takes.
+    On the coarse grid, but from detail measured at full size."""
+    s = cv2.boxFilter(s, -1, (SHARP_WIN // COARSE | 1,) * 2)
+    s[shrink(valid.astype(np.uint8), COARSE, cv2.INTER_NEAREST) == 0] = 0
+    return cv2.GaussianBlur(np.log(s + 1e-6), (0, 0), BLEND_SIGMA / COARSE)
+
+
+def _weights(leanings, valids: list, rows: slice) -> np.ndarray:
+    """The softmax over some rows, at full size and cut to where each frame reaches."""
+    top, bottom = max(rows.start // COARSE - 1, 0), -(-rows.stop // COARSE) + 1
+    L = np.stack([l[top:bottom] for l in leanings])
+    small = np.exp((L - L.max(0)) * BLEND_SHARPNESS)
+    s = slice(rows.start - top * COARSE, rows.stop - top * COARSE)
+    W = np.stack([enlarge_rows(x, COARSE, s, v.shape[1]) * v[rows]
+                  for x, v in zip(small, valids)])
     W /= np.maximum(W.sum(0), 1e-9)
     # Nothing valid anywhere but the reference: fall back to it rather than
     # emitting black, which no caller would notice until they looked.
@@ -387,24 +612,42 @@ def merge(frames: list, names: list = None, refine: bool = True):
     other.
     """
     names = names or [f"frame {i}" for i in range(len(frames))]
-    ref = frames[0]
-    lins = [to_linear(ref)]
-    valids = [np.ones(ref.shape[:2], bool)]
-    reports = [FrameReport(name=names[0], reference=True)]
-    for img, name in zip(frames[1:], names[1:]):
-        lin, valid, rep = align(ref, img, name, refine=refine)
-        reports.append(rep)
-        if rep.failed:
-            continue
-        lins.append(lin)
-        valids.append(valid)
+    ref = Reference(frames[0])
 
-    used = [r for r in reports if not r.failed]
-    W = blend_weights(lins, valids)
-    for r, wt in zip(used, W):
-        r.share = float(wt.mean())
-    out = sum(W[i][:, :, None] * lins[i] for i in range(len(lins)))
-    return to_srgb(out).round().astype(np.uint8), reports
+    def lean(img, table, valid):
+        return _leaning(shrink_linear(img, table, COARSE, _detail, DETAIL_REACH), valid)
+
+    with ThreadPoolExecutor(FRAMES_AT_ONCE) as pool:
+        ready = pool.submit(lambda: (ref.features, ref.tone))
+
+        def run(img, name):
+            ready.result()
+            warped, valid, _, rep = register(ref, img, name, refine)
+            if rep.failed:
+                return rep, None
+            table = linear_table(rep.gains)
+            return rep, (warped, table, valid, lean(warped, table, valid))
+        aligned = list(pool.map(run, frames[1:], names[1:]))
+
+    everywhere = np.ones(ref.gray.shape, bool)
+    table = linear_table()
+    aligned.insert(0, (FrameReport(name=names[0], reference=True),
+                       (ref.bgr, table, everywhere, lean(ref.bgr, table, everywhere))))
+    reports = [rep for rep, _ in aligned]
+    images, tables, valids, leanings = zip(*[kept for _, kept in aligned if kept])
+    out = np.empty_like(ref.bgr)
+    taken = []
+
+    def strip(s):
+        W = _weights(leanings, valids, s)
+        taken.append(W.sum((1, 2), dtype=np.float64))
+        lin = sum(wt[:, :, None] * cv2.LUT(img[s], t)
+                  for wt, img, t in zip(W, images, tables))
+        out[s] = to_srgb(lin).round()
+    _in_strips(strip, len(out))
+    for r, share in zip([r for r in reports if not r.failed], sum(taken) / ref.gray.size):
+        r.share = float(share)
+    return out, reports
 
 
 # ------------------------------------------------------------------------ CLI

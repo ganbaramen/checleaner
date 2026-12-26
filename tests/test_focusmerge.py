@@ -23,6 +23,7 @@ import os
 import sys
 import glob
 import tempfile
+import functools
 
 import numpy as np
 import cv2
@@ -31,7 +32,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
 from checleaner import to_linear, to_srgb
-from tools.focusmerge import (align, merge, sharpness, blend_weights,
+from tools.focusmerge import (align, linear_table, to_srgb8, merge, sharpness, blend_weights,
                               _tile_shifts, _moved_tiles, REFINE_TILES,
                               MIN_INLIERS, MOVE_TOL)
 from _harness import skip, run_tests
@@ -106,10 +107,10 @@ def _soften(img, mask, sigma=DEFOCUS):
     brightness step between its sharp and soft halves that no gain could match
     and that read as the merge shifting tone.
     """
-    lin = to_linear(img)
+    lin = cv2.LUT(img, linear_table())
     blurred = cv2.GaussianBlur(lin, (0, 0), sigma)
     m = mask[:, :, None]
-    return to_srgb(np.clip(lin * (1 - m) + blurred * m, 0, 1)).round().astype(np.uint8)
+    return to_srgb8(lin * (1 - m) + blurred * m)
 
 
 def _ramp(shape):
@@ -151,7 +152,8 @@ def _pose(img, dx=17.0, dy=-11.0, scale=1.012, rot=0.4):
 EXPOSURE = 1.06     # frame 2 is a touch brighter, as two hand-held shots are
 
 
-def make_pair(moved=None, seed=4, distort=True, exposure=EXPOSURE, dx=17.0,
+@functools.lru_cache(None)
+def make_pair(moved=None, seed=4, barrel=5.0, exposure=EXPOSURE, dx=17.0,
               blur=DEFOCUS):
     """Two shots of one desk: frame 1 sharp on the left, frame 2 sharp on the
     right, taken from slightly different positions. Returns (frame1, frame2).
@@ -159,7 +161,9 @@ def make_pair(moved=None, seed=4, distort=True, exposure=EXPOSURE, dx=17.0,
     `dx` is how far the camera moved sideways; a big one pushes whole tiles off
     the edge of the second shot, which is what the coverage test is for. `blur`
     is how hard the defocus bites -- tests/test_webfocus.py turns it down,
-    because ORB tolerates far less of a difference than SIFT does.
+    because ORB tolerates far less of a difference than SIFT does. `barrel` is
+    the lens distortion, in px at the corners. The frames are shared between tests,
+    so they come back read-only.
     """
     rng = np.random.default_rng(seed)
     scene = _cards(rng)
@@ -168,11 +172,11 @@ def make_pair(moved=None, seed=4, distort=True, exposure=EXPOSURE, dx=17.0,
     f1 = _soften(scene, ramp, blur)              # right half soft
     f2 = _soften(other, 1 - ramp, blur)          # left half soft
     f2 = _pose(f2, dx=dx)
-    if distort:
-        f2 = _barrel(f2)
+    f2 = _barrel(f2, barrel)
     # in linear light, because that is what an exposure difference *is* -- an
     # sRGB multiply is a tone curve change and no linear gain could undo it
-    f2 = to_srgb(np.clip(to_linear(f2) * exposure, 0, 1)).round().astype(np.uint8)
+    f2 = to_srgb8(to_linear(f2) * exposure)
+    f1.flags.writeable = f2.flags.writeable = False
     return f1, f2
 
 
@@ -303,7 +307,7 @@ def test_local_refinement_beats_the_homography_alone():
     refinement at all looks like a triumph. Written that way first, this test
     passed with the refinement disabled.
     """
-    f1, f2 = make_pair()
+    f1, f2 = make_pair(barrel=9.0)
     lin_h, _, _ = align(f1, f2, "f2", refine=False)
     lin_r, _, _ = align(f1, f2, "f2", refine=True)
     before, after = _misalignment(f1, lin_h), _misalignment(f1, lin_r)
@@ -350,6 +354,40 @@ def test_a_different_scene_is_refused_not_blended():
 
 
 # ------------------------------------------------------------- the movement check
+
+def _points(n, seed=0):
+    """n made-up keypoints spread over a frame, each with a descriptor of its own."""
+    rng = np.random.default_rng(seed)
+    return (rng.uniform(100, 2900, (n, 2)).astype(np.float32),
+            rng.uniform(0, 120, (n, 128)).astype(np.float32))
+
+
+def test_many_points_claiming_one_corner_do_not_outvote_the_real_view():
+    """Out of focus, hundreds of points look like the same corner of a card. Each
+    matching it agrees with the rest on a view squashed into that corner, and a sharp
+    shot was once dropped for it."""
+    from tools.focusmerge import _homography
+    at, looks = _points(150)
+    rng = np.random.default_rng(1)
+    crowd = rng.uniform(100, 2900, (600, 2)).astype(np.float32)
+    H, matches, inliers, _ = _homography(
+        (at, looks), (np.vstack([at, crowd]), np.vstack([looks, np.repeat(looks[:1], 600, 0)])))
+    assert matches <= 150, f"{matches} matches from 150 reference points"
+    assert inliers >= 149 and np.allclose(H / H[2, 2], np.eye(3), atol=1e-2), (inliers, H)
+
+
+def test_prints_at_two_heights_share_the_error():
+    """From the side, a print lying on another shifts against the desk's. Fitted to
+    the larger group alone, the other is left all of it off -- far enough that
+    glaremerge reported a still print as moved."""
+    from tools.focusmerge import _homography
+    at, looks = _points(400)
+    seen = at.copy()
+    seen[:160, 0] += 10
+    H, *_ = _homography((at, looks), (seen, looks))
+    off = np.linalg.norm(cv2.perspectiveTransform(seen[:, None], H)[:, 0] - at, axis=1)
+    assert np.median(off[:160]) < 8, f"the raised prints are left {np.median(off[:160]):.1f}px off"
+
 
 def test_a_lens_is_not_mistaken_for_a_moved_print():
     """The movement check's model is a *cubic* surface, because that is the shape

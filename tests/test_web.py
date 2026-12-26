@@ -826,4 +826,5 @@ def test_web_save_says_so_when_there_is_no_date_to_copy():
 
 
 if __name__ == "__main__":
-    sys.exit(run_tests(globals()))
+    sys.exit(run_tests(globals(), shared=[("row", "output", "results"), ("hosted",),
+                                          ("_save_through_page",)]))

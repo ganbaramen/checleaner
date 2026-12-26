@@ -966,7 +966,18 @@ and its EXIF.
 model, not an approximation — the prints all lie on one plane — which is also why
 the inlier count doubles as the "is this even the same layout?" test: the real pair
 reaches 1996 inliers of 2530 matches at 0.73 px median reprojection, so
-`MIN_INLIERS` = 60 refuses a stranger without coming near a real one.
+`MIN_INLIERS` = 60 refuses a stranger without coming near a real one. (Counted at
+full size with 8000 features; the tool now looks for 4000 on a copy up to
+`MATCH_SIZE` = 2048 px long.) Each point in the reference may be claimed by one match
+only. Out of focus, hundreds of points look like the same corner of a card and agree
+with each other on a view squashed into it, which could outvote the real one; with the
+rule, three pairs of real strangers fell from 33–123 inliers to 7–8.
+
+Prints lying on each other are not on one plane, and RANSAC settles on whichever height
+has the most points. Seen from the side, the others can then be left further off than
+glaremerge's flow reaches (`FLOW_MAX`), which reads as a print that moved: `152242224`
+did. So the view is refitted by least squares to every match within `REFIT_PX` = 15 of
+the first fit, which shares the error out between the heights.
 
 **2. Local refinement.** The homography still leaves a smooth ~1.4 px residual —
 lens distortion, which no projective transform can absorb, showing up here because
@@ -975,7 +986,9 @@ its size suggests: the changeover between two focus zones is exactly where both
 frames contribute, and blending frames a pixel apart *softens what it touches*,
 which is the thing being fixed. Phase-correlate a 10×10 grid of tiles, drop the
 ones with no answer (flat desk, weak peak, not fully covered by the other shot),
-fill from the neighbours, smooth, and remap. Skipping it costs B4 12% of its
+fill from the neighbours, smooth, and remap. The correction and the homography are
+applied as one map, so the photo is resampled once (cubic), which keeps slightly more
+detail than the two Lanczos passes it replaced. Skipping it costs B4 12% of its
 sharpness; with it, the worst of the thirteen prints keeps **96.9%** of the best
 single frame and the mean is **100.5%**.
 

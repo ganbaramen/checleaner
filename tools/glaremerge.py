@@ -26,7 +26,6 @@ method and where the constants came from.
 import os
 import sys
 import argparse
-import warnings
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
@@ -35,8 +34,12 @@ import numpy as np
 from scipy.optimize import minimize
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from checleaner import to_linear, to_srgb, _copy_exif
-from tools.focusmerge import align, _tile_shifts, WRITABLE, FrameReport
+from checleaner import to_srgb, _copy_exif
+from tools.focusmerge import (
+    align, register, resample, find_features, Reference, FrameReport, WRITABLE,
+    map_nodes, sample_at, MAP_PAD, COARSE, FRAMES_AT_ONCE, DETAIL_REACH,
+    linear_table, to_srgb8, shrink, shrink_linear, enlarge, enlarge_rows,
+    _tile_shifts, _in_strips)
 
 
 # ------------------------------------------------------------------ constants
@@ -100,6 +103,7 @@ DESK_REACH = 100            # px; wood is sampled this near the prints. Further 
 DESK_SIGMA = 2.0
 DESK_SLACK = 0.1            # log units; the wood's hue is steadier than its measurement
 DESK_TRIMS = 7
+DESK_SAMPLE = 50000         # px of wood are plenty to describe it by
 DESK_ALIKE = 0.7            # share of a gap that is wood-coloured; the two real gaps
                             # have 0.99, and no picture this size in eight sets passes 0.31
 DESK_GAP_MIN = 5000         # px; slivers of a picture can match by chance
@@ -141,8 +145,26 @@ class ShotReport:
     failed: str = ""
 
 
+# Whole shots at once. Separate from focusmerge's pool of leaf work, which these wait on.
+_SHOTS = ThreadPoolExecutor(FRAMES_AT_ONCE)
+
+
+def _each(fn, *shots) -> list:
+    return list(_SHOTS.map(fn, *shots))
+
+
 def _blur(x, sigma):
-    return cv2.GaussianBlur(x, (0, 0), sigma)
+    """Gaussian blur. A wide one is done on a smaller copy: what is left after it has
+    no detail the small copy lacks, and its cost otherwise grows with its width."""
+    k = int(sigma / 4)
+    if k < 2:
+        return cv2.GaussianBlur(x, (0, 0), sigma)
+    return enlarge(cv2.GaussianBlur(shrink(x, k), (0, 0), sigma / k), k, x.shape)
+
+
+def _scale(shape) -> int:
+    """How many times smaller the copy that decisions are made on is."""
+    return max(1, round(max(shape[:2]) / ANALYSIS))
 
 
 def _disc(k):
@@ -167,9 +189,8 @@ def focal_35mm(path: str):
 
 def _card_lines(img: np.ndarray):
     """Straight segments with paper on one side: (N x 4 endpoints, lengths)."""
-    k = min(1.0, ANALYSIS / max(img.shape[:2]))
-    g = cv2.cvtColor(cv2.resize(img, None, fx=k, fy=k, interpolation=cv2.INTER_AREA),
-                     cv2.COLOR_BGR2GRAY)
+    k = _scale(img.shape)
+    g = shrink(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), k)
     # Not LSD_REFINE_ADV: same lines, but it can take a minute over a noisy frame
     found = cv2.createLineSegmentDetector(cv2.LSD_REFINE_STD).detect(g)[0]
     if found is None:
@@ -190,7 +211,7 @@ def _card_lines(img: np.ndarray):
 
     a, b, paper = side(5), side(-5), np.percentile(g, 95)
     ok = (np.maximum(a, b) > PAPER_EDGE * paper) & (np.abs(a - b) > PAPER_STEP * paper)
-    return L[ok] / k, ln[ok]
+    return L[ok] * k, ln[ok]
 
 
 def straighten(img: np.ndarray, f35: float = None):
@@ -239,16 +260,16 @@ def straighten(img: np.ndarray, f35: float = None):
 
 
 def _apply_level(img, H):
-    """Warp by H onto a canvas that holds the whole result: (image, valid)."""
+    """Warp by H onto a canvas that holds the whole result: (image, valid, the warp)."""
     h, w = img.shape[:2]
     if H is None:
-        return img, np.ones((h, w), bool)
+        return img, np.ones((h, w), bool), np.eye(3)
     c = cv2.perspectiveTransform(np.float32([[[0, 0], [w, 0], [w, h], [0, h]]]), H)[0]
     lo = c.min(0)
     size = tuple(int(x) for x in np.ceil(c.max(0) - lo))
     H = np.array([[1, 0, -lo[0]], [0, 1, -lo[1]], [0, 0, 1]]) @ H
-    out = cv2.warpPerspective(img, H, size, flags=cv2.INTER_LANCZOS4)
-    return out, cv2.warpPerspective(np.ones((h, w), np.uint8), H, size) > 0
+    out = cv2.warpPerspective(img, H, size, flags=cv2.INTER_CUBIC)
+    return out, cv2.warpPerspective(np.ones((h, w), np.uint8), H, size) > 0, H
 
 
 # ------------------------------------------------------------------- the merge
@@ -272,47 +293,89 @@ def _excess(Y, V, tol, ink=None):
     without adding any, so at REGION scale it vanishes. Only a strong excess is
     taken at face value up close, which is what keeps thin streaks.
     """
-    n = len(Y)
-    cover = np.stack([_blur(v.astype(np.float32), REGION) for v in V])
-    wide = np.stack([_blur(y * v, REGION) for y, v in zip(Y, V)]) / np.maximum(cover, 1e-3)
-    wide[~V] = np.inf
+    n, h = len(Y), Y.shape[1]
+
+    def widen(y, v):
+        out = _blur(y * v, REGION) / np.maximum(_blur(v.astype(np.float32), REGION), 1e-3)
+        out[~v] = np.inf
+        return out
+    wide = np.stack(_each(widen, Y, V))
     dark = np.zeros_like(Y)
     voters = V.copy()
     if n > 2:
-        order = np.argsort(wide, 0)
-        first, second, third = (np.take_along_axis(wide, order[r:r + 1], 0)[0] for r in range(3))
-        ok = np.isfinite(third)
-        first, second, third = (np.where(ok, r, 0) for r in (first, second, third))
-        agree = ok & (second < BLOWN) & (third - second < GLARE_FLOOR + GLARE_TOL * second)
+        order = np.empty(Y.shape, np.uint8)
+        gap = np.empty(Y.shape[1:], np.float32)
+        agree = np.empty(Y.shape[1:], np.uint8)
+
+        def rank(s):
+            order[:, s] = o = np.argsort(wide[:, s], 0)
+            first, second, third = np.take_along_axis(wide[:, s], o[:3], 0)
+            ok = np.isfinite(third)
+            first, second, third = (np.where(ok, r, 0) for r in (first, second, third))
+            agree[s] = ok & (second < BLOWN) & (third - second < GLARE_FLOOR + GLARE_TOL * second)
+            gap[s] = (second - first) / (GLARE_FLOOR + tol * second)
+        _in_strips(rank, h)
         # Two streaks that cross in brightness match too, along a thin line
-        agree = cv2.morphologyEx(agree.astype(np.uint8), cv2.MORPH_OPEN, _disc(AGREE_MIN)) > 0
-        short = np.where(agree, (second - first) / (GLARE_FLOOR + tol * second), 0)
-        np.put_along_axis(dark, order[:1], short[None].astype(np.float32), 0)
+        agree = cv2.morphologyEx(agree, cv2.MORPH_OPEN, _disc(AGREE_MIN)) > 0
+        np.put_along_axis(dark, order[:1].astype(np.intp), np.where(agree, gap, 0)[None], 0)
+
         # It loses its vote out to the rim of the patch as well. There it falls
         # just short of being too dark, and as the baseline it would turn the
         # clean shots into glare all the way round.
-        for i in range(n):
-            out = cv2.dilate((dark[i] >= 1).astype(np.uint8), _disc(AGREE_RIM)) > 0
-            voters[i] &= ~(out & agree)
+        def unseat(d, v):
+            d = d >= 1
+            if d.any():
+                v &= ~((cv2.dilate(d.astype(np.uint8), _disc(AGREE_RIM)) > 0) & agree)
+        _each(unseat, dark, voters)
 
     def darkest(x):
-        m = np.where(voters, x, np.inf).min(0)
-        return np.where(np.isfinite(m), m, 0).astype(np.float32)
+        out = np.empty(x.shape[1:], np.float32)
 
-    lo = np.stack([_blur(y, 2) for y in Y])
+        def strip(s):
+            m = np.where(voters[:, s], x[:, s], np.inf).min(0)
+            out[s] = np.where(np.isfinite(m), m, 0)
+        _in_strips(strip, h)
+        return out
+
     # Grown a few px first: half a pixel off at a card edge and one shot reads dark.
     # Closed first of all, because the crack between two prints is wider or narrower
     # from each side: whichever shot saw into it made the rest look lit, and the one
     # that really was, with its crack filled in by glare, won the spot. Not where
     # there is `ink`, which is as thin and dark, and which glare does wash out.
-    shut = lo if ink is None else [
-        np.where(ink, y, cv2.morphologyEx(y, cv2.MORPH_CLOSE, _disc(CRACK))) for y in lo]
-    base = darkest(np.stack([cv2.dilate(y, _disc(7)) for y in shut]))
-    near = np.maximum(lo - base, 0) / (GLARE_FLOOR + tol * base)
-    base_wide = darkest(wide)
-    far = np.maximum(np.where(V, wide, 0) - base_wide, 0) / (GLARE_FLOOR + tol * base_wide)
-    bright = np.where(near > STRONG, near, np.minimum(near, far))
-    return np.maximum(bright, dark) * V, base
+    def grow(y):
+        y = _blur(y, 2)
+        shut = y if ink is None else np.where(
+            ink, y, cv2.morphologyEx(y, cv2.MORPH_CLOSE, _disc(CRACK)))
+        return y, cv2.dilate(shut, _disc(7))
+    lo, grown = map(np.stack, zip(*_each(grow, Y)))
+    base, base_wide = darkest(grown), darkest(wide)
+    E = np.empty_like(Y)
+
+    def score(s):
+        near = np.maximum(lo[:, s] - base[s], 0) / (GLARE_FLOOR + tol * base[s])
+        far = (np.maximum(np.where(V[:, s], wide[:, s], 0) - base_wide[s], 0)
+               / (GLARE_FLOOR + tol * base_wide[s]))
+        bright = np.where(near > STRONG, near, np.minimum(near, far))
+        E[:, s] = np.maximum(bright, dark[:, s]) * V[:, s]
+    _in_strips(score, h)
+    return E, base
+
+
+def _typical(x, V):
+    """The median over the shots that cover each spot; 0 where none does."""
+    out = np.empty(x.shape[1:], np.float32)
+
+    def strip(s):
+        v = V[:, s]
+        if x.ndim > v.ndim:
+            v = v[..., None]
+        got = np.sort(np.where(v, x[:, s], np.inf), 0)
+        n = v.sum(0)
+        mid = [np.take_along_axis(got, np.broadcast_to(i, got.shape[1:])[None], 0)[0]
+               for i in (np.maximum(n - 1, 0) // 2, np.minimum(n // 2, len(got) - 1))]
+        out[s] = np.where(n > 0, (mid[0] + mid[1]) / 2, 0)
+    _in_strips(strip, x.shape[1])
+    return out
 
 
 def _paper_white(typical):
@@ -324,6 +387,12 @@ def _paper_white(typical):
     s = _blur(cv2.dilate(s, _disc(int(WHITE_REACH / 4) | 1)), WHITE_REACH / 16)
     s = cv2.resize(s, typical.shape[1::-1], interpolation=cv2.INTER_LINEAR)
     return np.clip(s, WHITE_MIN * top, top)
+
+
+def _detail(lin):
+    """Fine-detail energy: focus where there is something to see, glitter on paper."""
+    lap = cv2.Laplacian(_blur(cv2.log(cv2.max(_luma(lin), 1e-3)), 1), cv2.CV_32F, ksize=3)
+    return cv2.multiply(lap, lap)
 
 
 def _halo(E):
@@ -356,12 +425,13 @@ def _desk(pale, colour):
     # pixels blurred into black, stretch the spread until pictures pass too. Trimming
     # alone can't save a sample that is a third floor, so none is taken far from the
     # prints, which do lie on the desk.
-    c = np.log(np.maximum(_blur(colour, 6), 1e-4))
+    c = cv2.log(np.maximum(_blur(colour, 6), 1e-4))
     open_desk = desk & (colour.max(-1) > 0)
     near = cv2.distanceTransform(1 - prints, cv2.DIST_L2, 5) < DESK_REACH
     wood = c[near & (cv2.erode(open_desk.astype(np.uint8), _disc(DESK_CLEAR), borderValue=1) > 0)]
     if len(wood) < DESK_GAP_MIN:
         return desk.astype(np.float32)
+    wood = wood[::len(wood) // DESK_SAMPLE + 1]
     keep = np.ones(len(wood), bool)
     for _ in range(DESK_TRIMS):
         mid = np.median(wood[keep], 0)
@@ -369,7 +439,12 @@ def _desk(pale, colour):
         keep = np.einsum("ni,ij,nj->n", wood - mid, np.linalg.inv(spread), wood - mid) < 9
     # allowed only now: any slack while trimming lets the floor stay in the sample
     inv = np.linalg.inv(spread + DESK_SLACK ** 2 * np.eye(3))
-    like = np.einsum("...i,ij,...j", c - mid, inv, c - mid) < DESK_SIGMA ** 2
+    like = np.empty(pale.shape, bool)
+
+    def strip(s):
+        d = c[s] - mid
+        like[s] = ((d @ inv) * d).sum(-1) < DESK_SIGMA ** 2
+    _in_strips(strip, len(like))
     hole = prints & (1 - shut)
     core = cv2.erode(hole, _disc(DESK_CLEAR)) > 0
     n, label = cv2.connectedComponents(hole)
@@ -390,12 +465,13 @@ def _even_weights(E, V, desk):
     fades out well before its own edge. Returns (weights, where there are any).
     """
     under = _blur(desk, DESK_SMOOTH) + 1e-3
-    wt = []
-    for e, v in zip(E, V):
+
+    def weigh(e, v):
         sheen = _blur(np.minimum(e, GLARE_CAP) * desk, DESK_SMOOTH) / under
         inside = np.ones(v.shape, np.float32) if v.all() else np.clip(
             cv2.distanceTransform(v.astype(np.uint8), cv2.DIST_L2, 5) / (2 * DESK_SMOOTH), 0, 1)
-        wt.append(np.exp(-DESK_COST * sheen) * inside * inside * (3 - 2 * inside))
+        return np.exp(-DESK_COST * sheen) * inside * inside * (3 - 2 * inside)
+    wt = _each(weigh, E, V)
     wt = np.stack(wt)
     total = wt.sum(0)
     return wt / np.maximum(total, 1e-9), (total > 1e-6).astype(np.float32)
@@ -410,10 +486,8 @@ def _parallax(ref_y, y, clean):
     fall to zero there instead put waves in the straight edge of a print's
     picture wherever a streak crossed it.
     """
-    def g8(v):
-        return to_srgb(np.clip(v, 0, 1)).round().astype(np.uint8)
     fl = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM).calc(
-        g8(ref_y), g8(y), None)
+        to_srgb8(ref_y), to_srgb8(y), None)
     # The wide margin is for blown streaks only. Around every faint veil it cost
     # the edges of dark pictures their only evidence, and one bulged by 2 px.
     blown = np.maximum(ref_y, y) > BLOWN
@@ -422,19 +496,25 @@ def _parallax(ref_y, y, clean):
     m *= np.hypot(fl[..., 0], fl[..., 1]) < FLOW_MAX
     if not m.any():
         return np.zeros_like(fl)
-    out = np.tile(np.float32([np.median(fl[..., c][m > 0]) for c in (0, 1)]), (*m.shape, 1))
+    # No scale here is finer than FLOW_SMOOTH, so nor is the grid it is worked out on
+    seen, moved = shrink(m, 3), shrink(fl * m[..., None], 3)
+    out = np.tile(np.float32([np.median(fl[::3, ::3, c][m[::3, ::3] > 0]) for c in (0, 1)]),
+                  (*seen.shape, 1))
     for sigma in (FLOW_SMOOTH * 8, FLOW_SMOOTH * 4, FLOW_SMOOTH * 2, FLOW_SMOOTH):
         # each finer scale is pulled toward the coarser by its lack of evidence
-        den = _blur(m, sigma)
-        out = np.dstack([(_blur(fl[..., c] * m, sigma) + 0.1 * out[..., c]) / (den + 0.1)
-                         for c in (0, 1)])
-    return out
+        den = _blur(seen, sigma / 3)[..., None]
+        out = (_blur(moved, sigma / 3) + 0.1 * out) / (den + 0.1)
+    return enlarge(out, 3, m.shape)
 
 
-def _shift(img, flow, interp=cv2.INTER_LANCZOS4):
-    h, w = img.shape[:2]
-    gx, gy = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
-    return cv2.remap(img, gx + flow[..., 0], gy + flow[..., 1], interp)
+def _shift(where: tuple, flow, k: int, shape: tuple) -> tuple:
+    """A shot's map into its photo, moved by the flow over a copy `k` times smaller. Moving the
+    map and not the picture means the photo is still resampled only once."""
+    x, y = map_nodes(*shape)
+    f = sample_at(flow, x, y, 1 / k, 1 / k)
+    x, y = x + f[..., 0] * k, y + f[..., 1] * k
+    pad = MAP_PAD * COARSE             # the first node is this far outside the frame
+    return tuple(sample_at(m, x + pad, y + pad, 1 / COARSE, 1 / COARSE) for m in where)
 
 
 def _lighting(ref_y, y, both):
@@ -447,23 +527,20 @@ def _lighting(ref_y, y, both):
     other three shots were clean there. Falloff and the phone's own shadow span
     the desk; sheen spans a print.
     """
-    h, w = y.shape
-    a, b = (cv2.resize(_blur(v, 6), (w // 8, h // 8), interpolation=cv2.INTER_AREA)
-            for v in (ref_y, y))
-    m = cv2.resize(both.astype(np.float32), (w // 8, h // 8), interpolation=cv2.INTER_AREA) > 0.99
+    a, b = (shrink(_blur(v, 6), 8) for v in (ref_y, y))
+    m = shrink(both.astype(np.float32), 8) > 0.99
     # card edges carry the misalignment, near-black carries nothing but noise
     m &= (a > 0.004) & (b > 0.004)
 
-    def basis(hh, ww):
-        gy, gx = np.mgrid[0:hh, 0:ww].astype(np.float32)
-        gx, gy = gx / max(ww - 1, 1) - 0.5, gy / max(hh - 1, 1) - 0.5
-        return np.stack([gx ** (p - q) * gy ** q
-                         for p in range(LIGHT_ORDER + 1) for q in range(p + 1)], -1)
-
-    A = basis(*a.shape)
+    hh, ww = a.shape
+    gy, gx = np.mgrid[0:hh, 0:ww].astype(np.float32)
+    gx, gy = gx / max(ww - 1, 1) - 0.5, gy / max(hh - 1, 1) - 0.5
+    A = basis = np.stack([gx ** (p - q) * gy ** q
+                          for p in range(LIGHT_ORDER + 1) for q in range(p + 1)], -1)
     if m.sum() < 10 * A.shape[-1]:
         return np.ones_like(y)
-    A, r = A[m], np.log(a[m] / b[m])
+    # a cubic surface needs a sample, not every pixel
+    A, r = A[m][::3], np.log(a[m] / b[m])[::3]
     c = np.zeros(A.shape[1], np.float32)
     c[0] = np.median(r)
     for _ in range(15):
@@ -472,7 +549,12 @@ def _lighting(ref_y, y, both):
         c = np.linalg.solve((A * wt[:, None]).T @ A + 1e-5 * wt.sum() * np.eye(len(c)),
                             (A * wt[:, None]).T @ r).astype(np.float32)
     lo, hi = np.percentile(A @ c, (0, 100))
-    return np.exp(np.clip(basis(h, w) @ c, lo, hi)).astype(np.float32)
+    return enlarge(np.exp(np.clip(basis @ c, lo, hi)).astype(np.float32), 8, y.shape)
+
+
+def _inner(valid: np.ndarray) -> np.ndarray:
+    """A little in from a shot's edge, where the last pixels are part blank."""
+    return cv2.erode(valid.astype(np.uint8), np.ones((15, 15)), borderValue=0) > 0
 
 
 def _biggest_rect(ok: np.ndarray):
@@ -505,81 +587,88 @@ def merge(shots: list, names: list = None, f35s: list = None, ref: int = None,
     f35s = f35s or [None] * len(shots)
     reports = [ShotReport(name=n) for n in names]
 
-    # Three at once: each alignment holds several full-size float frames, and
-    # more than that trades cores for swap.
-    with ThreadPoolExecutor(3) as pool:
-        fits = list(pool.map(straighten, shots, f35s))
-        for r, (H, r.tilt, r.level) in zip(reports, fits):
-            r.straightened = H is not None
-        if ref is None:
-            tilts = [r.tilt if r.straightened else np.inf for r in reports]
-            low = min(tilts)
-            ref = 0 if np.isinf(low) else next(i for i, t in enumerate(tilts)
-                                               if t <= low + REF_TIE)
-        reports[ref].reference = True
-        ref_img, ref_valid = _apply_level(shots[ref], fits[ref][0] if level else None)
+    looking = [_SHOTS.submit(find_features, s) for s in shots]
+    fits = _each(straighten, shots, f35s)
+    features = [f.result() for f in looking]
+    for r, (H, r.tilt, r.level) in zip(reports, fits):
+        r.straightened = H is not None
+    if ref is None:
+        tilts = [r.tilt if r.straightened else np.inf for r in reports]
+        low = min(tilts)
+        ref = 0 if np.isinf(low) else next(i for i, t in enumerate(tilts)
+                                           if t <= low + REF_TIE)
+    reports[ref].reference = True
+    ref_img, ref_valid, L = _apply_level(shots[ref], fits[ref][0] if level else None)
+    at, desc = features[ref]
+    if len(at):
+        at = cv2.perspectiveTransform(at[:, None], L)[:, 0]
+    target = Reference(ref_img, ref_valid, (at, desc))
+    target.tone                        # worked out before the threads all ask for it
+    others = [i for i in range(len(shots)) if i != ref]
+    aligned = _each(lambda i: register(target, shots[i], names[i], features=features[i]), others)
 
-        def run(i):
-            lin, valid, rep = align(ref_img, shots[i], names[i], ref_valid=ref_valid)
-            # Lanczos rings against the blank past a shot's edge
-            return i, lin, valid if valid is None else (
-                cv2.erode(valid.astype(np.uint8), np.ones((15, 15)),
-                          borderValue=0) > 0), rep
-        aligned = list(pool.map(run, [i for i in range(len(shots)) if i != ref]))
-
-    idx, lins, valids = [ref], [to_linear(ref_img).astype(np.float32)], [ref_valid]
-    for i, lin, valid, rep in aligned:
+    # Shots are held as 8-bit pixels, the table that makes them linear, and the map
+    # they were resampled through. The linear frames would be four times the size.
+    idx, frames, valids, tables, maps = [ref], [ref_img], [ref_valid], [linear_table()], [None]
+    for i, (frame, valid, where, rep) in zip(others, aligned):
         reports[i].align, reports[i].failed = rep, rep.failed
         if not rep.failed:
             idx.append(i)
-            lins.append(lin.astype(np.float32))
-            valids.append(valid)
+            frames.append(frame)
+            valids.append(_inner(valid))
+            tables.append(linear_table(rep.gains))
+            maps.append(where)
     del aligned
     H, W = ref_img.shape[:2]
-    k = min(1.0, ANALYSIS / max(H, W))
-    h, w = round(H * k), round(W * k)
+    k = _scale((H, W))
 
     def small(x, interp=cv2.INTER_AREA):
-        return cv2.resize(x, (w, h), interpolation=interp)
+        return shrink(x, k, interp)
 
-    def full(x):
-        return cv2.resize(x, (W, H), interpolation=cv2.INTER_LINEAR)
+    n = len(frames)
 
     V = np.stack([small(v.astype(np.uint8), cv2.INTER_NEAREST) > 0 for v in valids])
-    Y = np.stack([_luma(small(l)) for l in lins])
-    n = len(lins)
+    C = _each(lambda i: shrink_linear(frames[i], tables[i], k), range(n))
+    Y = np.stack([_luma(c) for c in C])
+    h, w = Y.shape[1:]
 
     # --- parallax between stacked prints
     E, _ = _excess(Y, V, GLARE_TOL_ROUGH)
-    for i in range(1, n):
+
+    def settle(i):
         flow = _parallax(Y[0], Y[i], V[0] & V[i] & (E[0] < 1) & (E[i] < 1))
-        big = full(flow) / k
-        lins[i] = np.maximum(_shift(lins[i], big), 0)
-        valids[i] = _shift(valids[i].astype(np.uint8), big, cv2.INTER_NEAREST) > 0
+        frames[i], valid = resample(shots[idx[i]], _shift(maps[i], flow, k, (H, W)), (H, W))
+        maps[i], valids[i] = None, _inner(valid)
         V[i] = small(valids[i].astype(np.uint8), cv2.INTER_NEAREST) > 0
-        Y[i] = _luma(small(lins[i]))
+        C[i] = shrink_linear(frames[i], tables[i], k)
+        Y[i] = _luma(C[i])
+    _each(settle, range(1, n))
 
     # --- even out the lighting, shot by shot, so what is left above the darkest
     # is reflection. Moving the phone moves its shadow and the falloff: up to 20%
     # on bare paper, which hides sheen and shows as patches where shots meet.
     light = np.ones_like(Y)
-    for i in range(1, n):
+
+    def relight(i):
         light[i] = _lighting(Y[0], Y[i], V[0] & V[i])
         Y[i] *= light[i]
+    _each(relight, range(1, n))
 
     # Pen strokes are thin enough to blur into the paper in what follows, and then
     # the sharp shot's handwriting is what gets punished. Ink has a colour (or is
     # black) in whichever shot shows it best; glitter is as white as paper.
-    ink, coloured = np.zeros((h, w), bool), np.zeros((h, w), bool)
-    for lin, y, v in zip(lins, Y, V):
-        c = _blur(small(lin), 1)
-        lit = v & (y > 0.8 * np.percentile(y[v], 97)) if v.any() else v
-        if lit.any():
-            c = c / np.maximum(np.median(c[lit], 0), 1e-4)
-        top = c.max(-1)
-        tint = top - c.min(-1) > INK_CHROMA * top
-        ink |= v & (tint | (top < 0.4))
-        coloured |= v & tint & (top >= 0.4)
+    def find_ink(c, y, v):
+        c = _blur(c, 1)
+        few = np.s_[::3, ::3]            # enough to know the paper's colour by
+        cs, ys, vs = c[few], y[few], v[few]
+        bright = vs & (ys > 0.8 * np.percentile(ys[vs], 97)) if vs.any() else vs
+        if bright.any():
+            c = c * np.float32(1 / np.maximum(np.median(cs[bright], 0), 1e-4))
+        r, g, b = cv2.split(c)
+        top = cv2.max(cv2.max(r, g), b)
+        tint = top - cv2.min(cv2.min(r, g), b) > INK_CHROMA * top
+        return v & (tint | (top < 0.4)), v & tint & (top >= 0.4)
+    ink, coloured = (np.any(m, 0) for m in zip(*_each(find_ink, C, Y, V)))
     E, base = _excess(Y, V, GLARE_TOL, cv2.dilate(coloured.astype(np.uint8), _disc(5)) > 0)
 
     # --- did anything move? Asked last, because before the flow parallax looks
@@ -587,8 +676,9 @@ def merge(shots: list, names: list = None, f35s: list = None, ref: int = None,
     # moved differs from itself as much as a streak does, and would be masked with
     # it. But a streak correlates with nothing, so it upsets a tile or two at
     # most (3 on the real shots) where a print takes a whole patch of them.
-    clean = np.stack([(cv2.dilate(e, _disc(GLARE_GROW)) < 1) & v for e, v in zip(E, V)])
-    grey = [to_srgb(np.clip(y, 0, 1)).astype(np.float32) for y in Y]
+    grown = _each(lambda e: cv2.dilate(np.minimum(e, GLARE_CAP), _disc(GLARE_GROW)), E)
+    clean = [(g < 1) & v for g, v in zip(grown, V)]
+    grey = _each(lambda y: to_srgb(y).astype(np.float32), Y)
     for i in range(1, n):
         d, ok, _ = _tile_shifts(grey[0], grey[i], 20, V[0] & V[i])
         off = ok & (np.hypot(d[..., 0], d[..., 1]) > MOVE_TOL)
@@ -596,7 +686,7 @@ def merge(shots: list, names: list = None, f35s: list = None, ref: int = None,
         reports[idx[i]].moved = int(size[size >= MOVE_TILES].sum())
 
     # --- choose: least reflection first, best focus among those
-    glare = np.stack([_blur(cv2.dilate(np.minimum(e, GLARE_CAP), _disc(GLARE_GROW)), 5) for e in E])
+    glare = np.stack([_blur(g, 5) for g in grown])
     # On bare paper the focus rule runs backwards. The border is embossed, and lit
     # at a low angle it glitters without getting much brighter on average, so the
     # test above lets it by and the focus test would then pick it for its detail.
@@ -605,9 +695,7 @@ def merge(shots: list, names: list = None, f35s: list = None, ref: int = None,
     # a clean one between its sparkles, so the darkest view alone doesn't look
     # like paper there. It still has to be half-way so, or a black jacket glaring
     # in two shots of three would pass.
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)     # spots no shot covers
-        typical = np.nan_to_num(np.nanmedian(np.where(V, Y, np.nan), 0)).astype(np.float32)
+    typical = _typical(Y, V)
     white = _paper_white(typical)
     pale = (_blur(typical, 2) > BARE * white) & (base > BARE / 2 * white)
     paper = cv2.erode((pale & ~ink).astype(np.float32), _disc(INK_MARGIN))
@@ -620,67 +708,71 @@ def merge(shots: list, names: list = None, f35s: list = None, ref: int = None,
     written = cv2.morphologyEx(pale.astype(np.uint8), cv2.MORPH_CLOSE, _disc(INK_MARGIN))
     written = cv2.erode(written, _disc(9)).astype(np.float32)
     blank = (pale & ~ink).astype(np.float32)
-    sparkle = []
-    for y in Y:
-        level = _blur(y * blank, SPARKLE_LEVEL) / (_blur(blank, SPARKLE_LEVEL) + 1e-3)
+    under, over_written = _blur(blank, SPARKLE_LEVEL) + 1e-3, _blur(written, GLITTER_SIGMA) + 1e-2
+
+    def detail(i):
+        y, c = Y[i], clean[i]
+        level = _blur(y * blank, SPARKLE_LEVEL) / under
         over = np.maximum(y / np.maximum(level, 0.05) - SPARKLE_FROM, 0) * written
-        sparkle.append(_blur(over, GLITTER_SIGMA) / (_blur(written, GLITTER_SIGMA) + 1e-2))
-    sparkle = np.stack(sparkle) * written
-    focus, glitter = [], []
-    for lin, c in zip(lins, clean):
+        sparkle = _blur(over, GLITTER_SIGMA) / over_written * written
         # at full size -- defocus does not survive the shrink -- and over clean
         # pixels only, or the hard rim of a streak counts as detail
-        lap = cv2.Laplacian(_blur(np.log(np.maximum(_luma(lin), 1e-3)), 1), cv2.CV_32F, ksize=3)
-        lap = small(lap * lap)
-        glitter.append(np.log(_blur(lap * paper, GLITTER_SIGMA) / (bare + 1e-3) + GLITTER_FLOOR))
+        lap = shrink_linear(frames[i], tables[i], k, _detail, DETAIL_REACH)
+        glitter = np.log(_blur(lap * paper, GLITTER_SIGMA) / (bare + 1e-3) + GLITTER_FLOOR)
         c = c.astype(np.float32) * (1 - paper)
-        focus.append(np.log((_blur(lap * c, FOCUS_SIGMA) + 1e-7)
-                            / (_blur(c, FOCUS_SIGMA) + 1e-3)))
-    focus = np.stack(focus)
-    glitter = np.stack(glitter)
-    glitter -= np.where(V.any(0), np.where(V, glitter, np.inf).min(0), 0)
-    glitter[~V] = 0
-    score = (np.maximum(FOCUS_WEIGHT * (focus - focus.max(0)), -FOCUS_CAP)
-             - np.minimum(GLITTER_COST * bare * glitter + SPARKLE_COST * sparkle, GLITTER_CAP)
-             - HALO_COST * (1 - border) * np.stack([_halo(e) for e in E])
-             - GLARE_COST * glare)
-    score[~V] = -1e6
-    wt = np.exp(score - score.max(0))
-    wt /= wt.sum(0)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)
-        colour = np.nan_to_num(np.nanmedian(np.stack(
-            [np.where(v[..., None], small(lin) * g[..., None], np.nan)
-             for lin, v, g in zip(lins, V, light)]), 0)).astype(np.float32)
+        focus = np.log((_blur(lap * c, FOCUS_SIGMA) + 1e-7) / (_blur(c, FOCUS_SIGMA) + 1e-3))
+        return sparkle, focus, glitter, _halo(E[i])
+    sparkle, focus, glitter, halo = map(np.stack, zip(*_each(detail, range(n))))
+    wt = np.empty(Y.shape, np.float32)
+
+    def choose(s):
+        v, f = V[:, s], focus[:, s]
+        g = glitter[:, s] - np.where(v.any(0), np.where(v, glitter[:, s], np.inf).min(0), 0)
+        g[~v] = 0
+        score = (np.maximum(FOCUS_WEIGHT * (f - f.max(0)), -FOCUS_CAP)
+                 - np.minimum(GLITTER_COST * bare[s] * g + SPARKLE_COST * sparkle[:, s], GLITTER_CAP)
+                 - HALO_COST * (1 - border[s]) * halo[:, s]
+                 - GLARE_COST * glare[:, s])
+        score[~v] = -1e6
+        x = np.exp(score - score.max(0))
+        wt[:, s] = x / x.sum(0)
+    _in_strips(choose, h)
+    # half size: it is only ever looked at blurred
+    colour = enlarge(_typical(
+        np.stack(_each(lambda c, g: shrink(c * g[..., None], 2), C, light)),
+        np.stack([shrink(v.astype(np.uint8), 2, cv2.INTER_NEAREST) > 0 for v in V])), 2, (h, w))
     desk = _blur(_desk(pale, colour), 2)
     even, some = _even_weights(E, V, desk)
     wt += desk * some * (even - wt)
 
-    total = np.zeros((H, W), np.float32)
-    out = np.zeros((H, W, 3), np.float32)
-    stuck = np.ones((H, W), bool)
-    for i in range(n):
-        a = full(wt[i].astype(np.float32)) * valids[i]
-        total += a
-        out += (a * full(light[i]))[..., None] * lins[i]
-        # judged before the lighting match, on the shot's own terms
-        stuck &= ~valids[i] | (_luma(lins[i]) / _gain(reports[idx[i]]) > 0.97)
-        lins[i] = None
-    seen = total > 1e-6
-    out /= np.maximum(total, 1e-6)[..., None]
+    out = np.empty((H, W, 3), np.uint8)
+    seen, stuck = np.empty((H, W), bool), np.empty((H, W), bool)
+
+    def blend(s):
+        total, acc, bad = 0, 0, True
+        for i in range(n):
+            lin, v = cv2.LUT(frames[i][s], tables[i]), valids[i][s]
+            a = enlarge_rows(wt[i], k, s, W) * v
+            total = total + a
+            acc = acc + (a * enlarge_rows(light[i], k, s, W))[..., None] * lin
+            # judged before the lighting match, on the shot's own terms
+            bad = bad & (~v | (_luma(lin) / _gain(reports[idx[i]]) > 0.97))
+        seen[s], stuck[s] = total > 1e-6, bad
+        out[s] = to_srgb(acc / np.maximum(total, 1e-6)[..., None]).round()
+    _in_strips(blend, H)
 
     sk = min(1.0, 400 / max(H, W))
     cover = cv2.resize(seen.astype(np.float32), None, fx=sk, fy=sk, interpolation=cv2.INTER_AREA)
     x0, y0, x1, y1 = (int(round(c / sk)) for c in _biggest_rect(cover > 0.999))
     crop = np.s_[y0:min(y1, H), x0:min(x1, W)]
-    small_crop = np.s_[int(y0 * k):int(y1 * k), int(x0 * k):int(x1 * k)]
+    small_crop = np.s_[y0 // k:y1 // k, x0 // k:x1 // k]
     for i, r in enumerate(idx):
         v = V[i][small_crop]
         reports[r].glare = float((E[i][small_crop] > 1)[v].mean()) if v.any() else 0.0
         reports[r].share = float(wt[i][small_crop].mean())
     stats = dict(one_shot=float((V[(slice(None),) + small_crop].sum(0) < 2).mean()),
                  stuck=float((stuck & seen)[crop].mean()))
-    return (to_srgb(np.clip(out[crop], 0, 1)).round().astype(np.uint8), reports, stats)
+    return out[crop].copy(), reports, stats
 
 
 def _gain(rep: ShotReport) -> float:

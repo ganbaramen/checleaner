@@ -197,6 +197,11 @@ def summarise(name: str, out: dict) -> dict:
     }
 
 
+# Photos on the go at once, each in a page of its own. A page holds a few full-size
+# copies of its photo, so this is memory as much as cores.
+PAGES = 3
+
+
 def run(files, save=None, quiet=False, serve=False):
     if sync_playwright is None:
         raise RuntimeError(NEEDS_PLAYWRIGHT)
@@ -205,14 +210,23 @@ def run(files, save=None, quiet=False, serve=False):
         url = stack.enter_context(hosted_site()) if serve else f"file://{PAGE}"
         p = stack.enter_context(sync_playwright())
         browser = p.chromium.launch()
-        page = browser.new_page()
-        page.on("pageerror", lambda e: errs.append(str(e)))
-        page.on("console",
-                lambda m: errs.append("console: " + m.text) if m.type == "error" else None)
-        for f in files:
-            name = pathlib.Path(f).name
-            page.goto(url)
-            page.set_input_files("#pick", str(pathlib.Path(f).resolve()))
+        pages = []
+        for _ in range(min(PAGES, len(files))):
+            page = browser.new_page()
+            page.on("pageerror", lambda e: errs.append(str(e)))
+            page.on("console",
+                    lambda m: errs.append("console: " + m.text) if m.type == "error" else None)
+            pages.append(page)
+
+        def start(i):
+            if i < len(files):
+                page = pages[i % len(pages)]
+                page.goto(url)
+                page.set_input_files("#pick", str(pathlib.Path(files[i]).resolve()))
+        for i in range(len(pages)):
+            start(i)
+        for i, f in enumerate(files):
+            page, name = pages[i % len(pages)], pathlib.Path(f).name
             page.wait_for_function(DONE, timeout=180_000)
             row = summarise(name, page.evaluate(READ))
             rows.append(row)
@@ -231,6 +245,7 @@ def run(files, save=None, quiet=False, serve=False):
                     dst = pathlib.Path(save) / (pathlib.Path(name).stem + ".jpg")
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     dst.write_bytes(base64.b64decode(uri.split(",", 1)[1]))
+            start(i + len(pages))
         browser.close()
     return rows, errs
 

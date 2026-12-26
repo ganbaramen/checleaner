@@ -31,6 +31,7 @@ import os
 import sys
 import glob
 import tempfile
+import functools
 
 import cv2
 import numpy as np
@@ -83,6 +84,13 @@ def _merge(frames, names=None):
         return row, img
 
 
+@functools.lru_cache(None)
+def _merged_pair():
+    """The standard pair through the page, once: (frame 1, frame 2, row, merged)."""
+    f1, f2 = make_pair()
+    return f1, f2, *_merge([f1, f2], ["a.jpg", "b.jpg"])
+
+
 def _halves(img):
     s = sharpness(to_linear(img))
     h, w = s.shape
@@ -96,8 +104,7 @@ def test_page_takes_the_sharp_side_of_each_frame():
     """The whole point, on the page rather than in numpy: neither input is good
     everywhere and the output is. Measured on the page's own merged canvas, not
     on anything Python produced."""
-    f1, f2 = make_pair()
-    row, out = _merge([f1, f2], ["a.jpg", "b.jpg"])
+    f1, f2, row, out = _merged_pair()
     assert out is not None, row["status"]
     assert row["frames"] == "2/2", row
     l1, r1 = _halves(f1)
@@ -111,8 +118,7 @@ def test_page_takes_the_sharp_side_of_each_frame():
 def test_page_keeps_the_first_shot_as_the_reference():
     """The output takes the first file's framing and dimensions -- everything
     downstream, EXIF included, assumes it."""
-    f1, f2 = make_pair()
-    row, out = _merge([f1, f2], ["a.jpg", "b.jpg"])
+    f1, f2, row, out = _merged_pair()
     assert out.shape == f1.shape, (out.shape, f1.shape)
     assert row["size"] == f"{f1.shape[1]}x{f1.shape[0]}", row["size"]
 
@@ -121,8 +127,7 @@ def test_page_matches_exposure_onto_the_first_shot():
     """The fixture's second frame is a known EXPOSURE brighter in linear light,
     so the gain the page reports has a right answer to check against. Colour is
     checleaner's job; a merge that drifted would de-match the whole library."""
-    f1, f2 = make_pair()
-    row, _ = _merge([f1, f2], ["a.jpg", "b.jpg"])
+    _, _, row, _ = _merged_pair()
     gains = [float(v) for v in row["gains"].split(",")]
     for name, g in zip("RGB", gains):
         assert abs(g - 1 / EXPOSURE) < 0.02, \
@@ -257,8 +262,7 @@ def test_page_stays_quiet_on_a_still_desk():
     of them came back 8-49 px out on a still desk. Response cannot separate those
     from good tiles; having company that agrees can. See `movedTiles`.
     """
-    f1, f2 = make_pair()
-    row, _ = _merge([f1, f2], ["a.jpg", "b.jpg"])
+    _, _, row, _ = _merged_pair()
     assert row["moved"] == "-" or row["moved"].startswith("0@"), \
         f"clean pair reported movement: {row['moved']}"
 
@@ -346,4 +350,4 @@ def test_real_pair_registers_as_well_as_sift_does():
 
 
 if __name__ == "__main__":
-    sys.exit(run_tests(globals()))
+    sys.exit(run_tests(globals(), shared=[("_merged_pair",)]))
