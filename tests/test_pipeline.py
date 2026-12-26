@@ -397,6 +397,26 @@ def test_colour_targets_hit_238_and_2():
     assert np.all(np.abs(black - 2.2) < 0.8), f"black landed {np.round(black,3)}, want 2.2"
 
 
+def test_unevenly_lit_border_is_not_brightened_twice():
+    """The border first measured must end on 238.8 however unevenly it is lit.
+    Corrected, its bright end passes the 250 that measure() ignores, so re-reading
+    white there sees only the dim end and asks for more gain. That loop left 42 of
+    276 real photos at 244-254."""
+    rgb = make_single().astype(np.float32)
+    rgb[:int(rgb.shape[0] * 0.3)] *= 0.9      # the top of the card in dimmer light
+    white_t = np.full(3, float(to_linear(np.array([238.8]))[0]))
+    black_t = np.full(3, float(to_linear(np.array([2.2]))[0]))
+    m = measure(rgb)
+    gain, off = solve_levels(rgb, m, white_t, black_t)
+    landed = to_srgb(m.white * gain + off)
+    assert np.all(np.abs(landed - 238.8) < 0.5), \
+        f"border landed {np.round(landed, 1)}, want 238.8"
+    # the premise: a re-read of the corrected frame really does come out dark
+    seen = to_srgb(measure(to_srgb(soft_shoulder(
+        np.clip(to_linear(rgb) * gain + off, 0, None)))).white)
+    assert seen.max() < 237, f"fixture is lit too evenly to test this: {np.round(seen, 1)}"
+
+
 def test_crushed_black_still_has_a_black_point():
     """Enough pure black to *be* the 0.5th percentile must still be measured.
     With `lum < p0.5` the mask is empty and the black point is NaN, which

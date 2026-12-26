@@ -80,16 +80,19 @@ gain = (W_target - B_target) / (W_measured - B_measured)
 off  = B_target - gain * B_measured
 ```
 
-Then iterate. Applying the transform moves the very pixels the anchors were
-measured from, so re-measure the corrected frame and nudge the working targets
-until white is within 0.4% and black within 0.0004 (linear). Usually 1–3 passes.
+That puts the measured border exactly on target in one pass. Black is a mean, and
+pixels clipped at 0 pull it off, so re-measure the corrected frame and nudge the
+*black* target until it is within 0.0004 (linear).
 
-Some photos never settle: the source is bytes, so the reading steps over the
-tolerance, and each extra nudge puts more of the border past the 250 clip that the
-measurement excludes. The app keeps the **closest pass it saw** rather than the last.
-It has to: its readings are coarser, and `022356313` ran away to twice the gain it
-needed. `checleaner.py` still keeps the last, and on `145802658` creeps to 2.06 red
-gain where its third pass had been the closest.
+**White is never re-aimed from the corrected frame.** `measure()` skips pixels at 250
+and over, so on an unevenly lit border the corrected bright end drops out, the rest
+reads as too dark, and re-aiming raises the gain, which hides more of the border.
+`checleaner.py` did that until 2026-12-26 and left 42 of 276 photos at 244–254.
+
+The app still re-aims both ends, and keeps the **closest pass it saw** rather than the
+last, which stops the worst of it (`022356313` ran away to twice the gain it needed).
+It does not cure the cause: where the loop *settles* too bright, the closest pass is the
+bright one.
 
 Highlights get a **soft shoulder** (`tanh` above a knee at 0.90 linear) instead of
 hard clipping. Without it, brightening a border turns paper texture into a flat

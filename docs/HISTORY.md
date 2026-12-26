@@ -2191,6 +2191,23 @@ Checked by byte-comparing every output and `report.csv` against the previous cod
 all three folders. A photo with no print in it used to stop the run; it is now balanced
 and left whole.
 
+## 2026-12-26 — Borders brightened twice
+
+The level solve re-read white from its own corrected frame, where the brightest border
+no longer counts (`docs/PIPELINE.md` § 2), and kept adding gain. Measured where the
+border was first read, 42 of 276 processed photos ended at 244–254 instead of 238.8, 12 of
+them at 250 or more (`234907246` worst). Keeping the closest pass, as the app does, would
+have helped five. White is now aimed once.
+
+Only those 42 were redone. The old copies are in `balanced_before_20261226/` in each
+folder. The rest were left alone, so a `--force` run would shift many of them too, mostly
+darker by under 2%.
+
+**`--force` would also destroy hand edits.** Six finished copies were changed by hand after
+the run: `082727119`, `060240923` and `042617277` turned upright, and `011234498`,
+`082314396` and `082549639` with stickers added. Found by comparing every output with a
+fresh run of the old code. Set them aside before forcing `chekis/main/`.
+
 ## Known unfixable, so nobody re-litigates them
 
 - **Blown white references.** Where the paper is already clipped in the original

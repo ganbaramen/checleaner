@@ -264,10 +264,9 @@ def solve_levels(rgb: np.ndarray, m: Measurement, white_t, black_t, iters=6,
                  paper: np.ndarray | None = None):
     """Per-channel gain+offset in linear light mapping white->white_t, black->black_t.
 
-    Applying the transform moves the pixels the anchors were measured from, so a
-    couple of re-measure passes are needed to actually land on target. `paper`
-    must be the same mask `m` was measured with, or the loop chases a target
-    measured somewhere else and never converges.
+    White needs one pass: the gain puts the border `m` measured exactly on target.
+    Black takes a couple more, because it is a *mean* and the pixels clipped at 0
+    pull it off. `paper` must be the same mask `m` was measured with.
     """
     return _solve_and_measure(rgb, m, white_t, black_t, iters, paper)[:2]
 
@@ -279,16 +278,19 @@ def _solve_and_measure(rgb, m: Measurement, white_t, black_t, iters=6, paper=Non
         return _curve(rgb, lambda x: to_srgb(
             soft_shoulder(np.clip(to_linear(x) * gain + off, 0, None))))
 
-    W, B = white_t.copy(), black_t.copy()
+    # Only black is re-aimed. measure() skips pixels at 250 and over, so on the
+    # corrected frame it no longer sees the brightest part of an unevenly lit
+    # border and reads what is left as too dark. Re-aiming white at that raised the
+    # gain, which hid more of the border, and so on: 145802658's ended at 253.
+    B = black_t.copy()
     gain = off = None
     for _ in range(iters):
-        gain = (W - B) / (m.white - m.black)
+        gain = (white_t - B) / (m.white - m.black)
         off = B - gain * m.black
         got = measure(corrected(), paper=paper)
-        err_w, err_b = white_t / got.white, black_t - got.black
-        if np.max(np.abs(err_w - 1)) < 0.004 and np.max(np.abs(err_b)) < 0.0004:
+        err_b = black_t - got.black
+        if np.max(np.abs(err_b)) < 0.0004:
             return gain, off, got
-        W = W * err_w
         B = B + err_b
     return gain, off, measure(corrected(), paper=paper)
 
