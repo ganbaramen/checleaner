@@ -106,7 +106,7 @@
   Everything runs on the phone; no photo leaves it.
 </p>
 
-<script>
+<script id="maths">
 "use strict";
 
 /* ============================================================================
@@ -227,158 +227,318 @@ const shoulder = (x, knee = 0.90) =>
 
 /* --------------------------------------------------------------- utilities */
 
-function percentile(arr, p, stride = 1) {
-  const s = [];
-  for (let i = 0; i < arr.length; i += stride) s.push(arr[i]);
-  s.sort((a, b) => a - b);
-  return s[Math.min(s.length - 1, Math.max(0, Math.floor(p / 100 * (s.length - 1))))];
+/* The value that would sit at index k if `a` were sorted. Reorders `a`. Sorting
+   to read one element was a third of the whole run; this looks at each value
+   two or three times instead of twenty. */
+function kth(a, k) {
+  let lo = 0, hi = a.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1, p = a[lo], q = a[mid], r = a[hi];
+    const pivot = p < q ? (q < r ? q : p < r ? r : p) : (p < r ? p : q < r ? r : q);
+    let i = lo, j = hi;
+    while (i <= j) {
+      while (a[i] < pivot) i++;
+      while (a[j] > pivot) j--;
+      if (i <= j) { const t = a[i]; a[i] = a[j]; a[j] = t; i++; j--; }
+    }
+    if (k <= j) hi = j; else if (k >= i) lo = i; else break;
+  }
+  return a[k];
+}
+
+/* The p-th percentile of values that run from 0 to about 255. Exact: counting them
+   into bins says which bin holds the answer, and only that bin is put in order. */
+const BINS = new Int32Array(1025);
+const binOf = v => v < 0 ? 0 : v >= 256 ? 1024 : (v * 4) | 0;
+function percentile(s, p) {
+  let k = Math.min(s.length - 1, Math.max(0, Math.floor(p / 100 * (s.length - 1)))), b = 0, m = 0;
+  BINS.fill(0);
+  for (let i = 0; i < s.length; i++) BINS[binOf(s[i])]++;
+  while (k >= BINS[b]) k -= BINS[b++];
+  const same = new Float64Array(BINS[b]);
+  for (let i = 0; i < s.length; i++) if (binOf(s[i]) === b) same[m++] = s[i];
+  return kth(same, k);
 }
 function medianOf(vals) {
-  vals.sort((a, b) => a - b);
   const n = vals.length;
   if (!n) return 0;
-  return n % 2 ? vals[(n - 1) >> 1] : 0.5 * (vals[n / 2 - 1] + vals[n / 2]);
+  const a = Float64Array.from(vals);
+  return n % 2 ? kth(a, (n - 1) >> 1) : 0.5 * (kth(a, n / 2 - 1) + kth(a, n / 2));
 }
-// integral image, for box mean/variance and binary morphology in O(1) per pixel
-function integral(src, w, h) {
-  const I = new Float64Array((w + 1) * (h + 1));
-  for (let y = 0; y < h; y++) {
-    let run = 0;
-    for (let x = 0; x < w; x++) {
-      run += src[y * w + x];
-      I[(y + 1) * (w + 1) + x + 1] = I[y * (w + 1) + x + 1] + run;
-    }
+
+/* Binary morphology with a (2r+1)-square window clipped to the frame: dilate =
+   any set, erode = all set. Masks are packed 32 pixels to a word, so one shift
+   moves 32 of them, and a window is grown by doubling rather than one pixel at a
+   time: a mask already grown by k covers every offset up to 2k + 1. */
+function packBits(mask, w, h) {
+  const W = (w + 31) >> 5, P = new Int32Array(W * h);
+  for (let y = 0, i = 0; y < h; y++)
+    for (let x = 0; x < w; x++, i++) if (mask[i]) P[y * W + (x >> 5)] |= 1 << (x & 31);
+  return P;
+}
+const bitAt = (P, w, x, y) => (P[y * ((w + 31) >> 5) + (x >> 5)] >>> (x & 31)) & 1;
+// the word of a row's mask whose bits run from x0 to x1 inclusive, at word k
+const span = (k, x0, x1) => {
+  const lo = Math.max(x0 - k * 32, 0), hi = Math.min(x1 - k * 32, 31);
+  return lo > hi ? 0 : (-1 << lo) & (-1 >>> (31 - hi));
+};
+function runBits(runs, w, h) {
+  const W = (w + 31) >> 5, P = new Int32Array(W * h);
+  for (let i = 0; i < runs.length; i += 3) {
+    const x0 = runs[i + 1], x1 = runs[i + 2];
+    for (let k = x0 >> 5; k <= x1 >> 5; k++) P[runs[i] * W + k] |= span(k, x0, x1);
   }
-  return I;
+  return P;
 }
-function boxSum(I, w, x0, y0, x1, y1) {
-  const W = w + 1;
-  return I[y1 * W + x1] - I[y0 * W + x1] - I[y1 * W + x0] + I[y0 * W + x0];
-}
-function boxStats(src, w, h, r) {
-  const I = integral(src, w, h);
-  const sq = new Float64Array(w * h);
-  for (let i = 0; i < w * h; i++) sq[i] = src[i] * src[i];
-  const I2 = integral(sq, w, h);
-  const mean = new Float32Array(w * h), sd = new Float32Array(w * h);
-  for (let y = 0; y < h; y++) {
-    const y0 = Math.max(0, y - r), y1 = Math.min(h, y + r + 1);
-    for (let x = 0; x < w; x++) {
-      const x0 = Math.max(0, x - r), x1 = Math.min(w, x + r + 1);
-      const n = (x1 - x0) * (y1 - y0);
-      const m = boxSum(I, w, x0, y0, x1, y1) / n;
-      const v = boxSum(I2, w, x0, y0, x1, y1) / n - m * m;
-      mean[y * w + x] = m;
-      sd[y * w + x] = v > 0 ? Math.sqrt(v) : 0;
+function dilateBits(P, w, h, r) {
+  const W = (w + 31) >> 5;
+  let a = P, b = new Int32Array(P.length);
+  for (let k = 0; k < r;) {
+    const s = Math.min(2 * k + 1, r - k, 31), t = 32 - s;
+    for (let y = 0, i = 0; y < h; y++) for (let x = 0; x < W; x++, i++) {
+      const v = a[i];
+      b[i] = v | (v << s) | (v >>> s) | (x ? a[i - 1] >>> t : 0) | (x < W - 1 ? a[i + 1] << t : 0);
     }
+    [a, b] = [b, a === P ? new Int32Array(P.length) : a];
+    k += s;
   }
-  return { mean, sd };
-}
-// binary morphology via integral image: dilate = any set in window, erode = all set
-function morph(mask, w, h, r, mode) {
-  const I = integral(mask, w, h);
-  const out = new Uint8Array(w * h);
-  for (let y = 0; y < h; y++) {
-    const y0 = Math.max(0, y - r), y1 = Math.min(h, y + r + 1);
-    for (let x = 0; x < w; x++) {
-      const x0 = Math.max(0, x - r), x1 = Math.min(w, x + r + 1);
-      const s = boxSum(I, w, x0, y0, x1, y1);
-      out[y * w + x] = mode === "d" ? (s > 0 ? 1 : 0)
-                                    : (s === (x1 - x0) * (y1 - y0) ? 1 : 0);
-    }
+  for (let k = 0; k < r;) {
+    const s = Math.min(2 * k + 1, r - k), up = s * W, end = (h - s) * W;
+    for (let i = 0; i < a.length; i++)
+      b[i] = a[i] | (i >= up ? a[i - up] : 0) | (i < end ? a[i + up] : 0);
+    [a, b] = [b, a];
+    k += s;
   }
-  return out;
+  // whatever spilled past the right-hand edge isn't in the frame
+  if (w & 31) for (let i = W - 1; i < a.length; i += W) a[i] &= (1 << (w & 31)) - 1;
+  return a;
 }
-const close = (m, w, h, r) => morph(morph(m, w, h, r, "d"), w, h, r, "e");
+function erodeBits(P, w, h, r) {              // all set = nothing unset
+  const W = (w + 31) >> 5, tail = w & 31 ? (1 << (w & 31)) - 1 : -1;
+  const flip = Q => Q.map((v, i) => (i + 1) % W ? ~v : ~v & tail);
+  return flip(dilateBits(flip(P), w, h, r));
+}
+const openBits = (P, w, h, r) => dilateBits(erodeBits(P, w, h, r), w, h, r);
+
 // box blur on RGBA, standing in for the Gaussian the Python does before Lab.
 // Without it the desk's wood grain survives into the mask and the morphology
-// merges print and grain into one sprawling blob.
+// merges print and grain into one sprawling blob. Running sums, as in measure(),
+// and the division is a table because only (2r+1)² * 255 answers exist.
 function blurRGBA(data, w, h, r) {
-  const out = new Uint8ClampedArray(data.length);
-  for (let c = 0; c < 3; c++) {
-    const plane = new Float64Array(w * h);
-    for (let i = 0; i < w * h; i++) plane[i] = data[i * 4 + c];
-    const I = integral(plane, w, h);
-    for (let y = 0; y < h; y++) {
-      const y0 = Math.max(0, y - r), y1 = Math.min(h, y + r + 1);
-      for (let x = 0; x < w; x++) {
-        const x0 = Math.max(0, x - r), x1 = Math.min(w, x + r + 1);
-        out[(y * w + x) * 4 + c] = boxSum(I, w, x0, y0, x1, y1) / ((x1 - x0) * (y1 - y0));
+  const out = new Uint8ClampedArray(data.length), col = new Int32Array(w * 3), tables = [];
+  const table = n => tables[n] || (tables[n] = Uint8ClampedArray.from({ length: n * 255 + 1 }, (_, s) => s / n));
+  for (let y = -r; y < h; y++) {
+    if (y + r < h) for (let k = 0, p = (y + r) * w * 4; k < col.length; k += 3, p += 4) {
+      col[k] += data[p]; col[k + 1] += data[p + 1]; col[k + 2] += data[p + 2];
+    }
+    if (y < 0) continue;
+    if (y > r) for (let k = 0, p = (y - r - 1) * w * 4; k < col.length; k += 3, p += 4) {
+      col[k] -= data[p]; col[k + 1] -= data[p + 1]; col[k + 2] -= data[p + 2];
+    }
+    const ny = Math.min(h, y + r + 1) - Math.max(0, y - r);
+    const middle = table(ny * Math.min(w, 2 * r + 1));      // the same all along the row
+    let a = 0, b = 0, c = 0;
+    for (let k = 0; k < Math.min(r, w) * 3; k += 3) { a += col[k]; b += col[k + 1]; c += col[k + 2]; }
+    for (let x = 0, p = y * w * 4, on = r * 3, off = (-r - 1) * 3; x < w; x++, p += 4, on += 3, off += 3) {
+      let t = middle;
+      if (off >= 0 && on < col.length) {
+        a = a + col[on] - col[off] | 0; b = b + col[on + 1] - col[off + 1] | 0; c = c + col[on + 2] - col[off + 2] | 0;
+      } else {
+        if (on < col.length) { a += col[on]; b += col[on + 1]; c += col[on + 2]; }
+        if (off >= 0) { a -= col[off]; b -= col[off + 1]; c -= col[off + 2]; }
+        t = table(ny * (Math.min(w, x + r + 1) - Math.max(0, x - r)));
       }
+      out[p] = t[a]; out[p + 1] = t[b]; out[p + 2] = t[c]; out[p + 3] = 255;
     }
   }
-  for (let i = 3; i < out.length; i += 4) out[i] = 255;
   return out;
 }
-const open  = (m, w, h, r) => morph(morph(m, w, h, r, "e"), w, h, r, "d");
 
 /* ------------------------------------------------------------------ CIELAB */
 /* OpenCV's 8-bit convention (L 0-255, a/b offset by 128) so every threshold
    ported from the Python keeps its meaning. */
-function toLab(data, w, h) {
-  const L = new Float32Array(w * h), A = new Float32Array(w * h), B = new Float32Array(w * h);
-  const f = t => t > 0.008856 ? Math.cbrt(t) : (7.787 * t + 16 / 116);
-  for (let i = 0, p = 0; i < w * h; i++, p += 4) {
-    const r = LIN[data[p]], g = LIN[data[p + 1]], b = LIN[data[p + 2]];
-    const X = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.9505;
-    const Y =  0.2126 * r + 0.7152 * g + 0.0722 * b;
-    const Z = (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.0890;
-    const fx = f(X), fy = f(Y), fz = f(Z);
-    L[i] = (116 * fy - 16) * 255 / 100;
-    A[i] = 500 * (fx - fy) + 128;
-    B[i] = 200 * (fy - fz) + 128;
+const part = k => Float64Array.from(LIN, v => k * v);
+const X_R = part(0.4124), X_G = part(0.3576), X_B = part(0.1805);
+const Y_R = part(0.2126), Y_G = part(0.7152), Y_B = part(0.0722);
+const Z_R = part(0.0193), Z_G = part(0.1192), Z_B = part(0.9505);
+
+// Cube root on (0.008, 1.2): a table to start from and one Halley step, good to
+// 1e-10. Math.cbrt is exact and several times slower.
+const CBRT = Float64Array.from({ length: 2460 }, (_, i) => Math.cbrt(i / 2048));
+const labF = t => {
+  if (t <= 0.008856) return 7.787 * t + 16 / 116;
+  const u = t * 2048, k = u | 0, y = CBRT[k] + (u - k) * (CBRT[k + 1] - CBRT[k]), y3 = y * y * y;
+  return y * (y3 + 2 * t) / (2 * y3 + t);
+};
+// L, A, B of one pixel, into a scratch the caller reads straight back
+const LAB = new Float32Array(3);
+function toLab(r, g, b) {
+  const fy = labF(Y_R[r] + Y_G[g] + Y_B[b]);
+  LAB[0] = (116 * fy - 16) * 255 / 100;
+  LAB[1] = 500 * (labF((X_R[r] + X_G[g] + X_B[b]) / 0.9505) - fy) + 128;
+  LAB[2] = 200 * (fy - labF((Z_R[r] + Z_G[g] + Z_B[b]) / 1.0890)) + 128;
+  return LAB;
+}
+
+/* Paper is bright and near-neutral: within 0.62 of the frame's own white `hi`, and
+   less than 16 off grey. That white is picked by luminance, which runs in the same
+   order as L and is cheaper; `at` is the first pixel to sample. */
+function lumSample(blur, at, end, stride) {
+  const out = new Float32Array(Math.max(0, Math.ceil((end - at) / stride)));
+  for (let k = 0, p = at * 4; k < out.length; k++, p += stride * 4)
+    out[k] = 255 * (Y_R[blur[p]] + Y_G[blur[p + 1]] + Y_B[blur[p + 2]]);
+  return out;
+}
+const whiteOf = sample => Math.fround((116 * labF(percentile(sample, 99) / 255) - 16) * 255 / 100);
+
+/* The paper of rows y0..y1 of a blurred frame, packed. `L` is filled in only where
+   it clears the bar, which spares the desk the colour conversion; nothing asks
+   about the rest. */
+function paperMask(blur, w, y0, y1, hi) {
+  const W = (w + 31) >> 5, L = new Float32Array((y1 - y0) * w), mask = new Int32Array(W * (y1 - y0));
+  const bar = 0.62 * hi;
+  // the bar as a luminance, a hair low, so that most desk is one comparison
+  const fy = (bar * 100 / 255 + 16) / 116;
+  const dark = fy * fy * fy > 0.0089 ? fy * fy * fy * 0.99999 : 0;
+  for (let y = 0, i = 0, p = y0 * w * 4; y < y1 - y0; y++) for (let x = 0; x < w; x++, i++, p += 4) {
+    const r = blur[p], g = blur[p + 1], b = blur[p + 2];
+    if (Y_R[r] + Y_G[g] + Y_B[b] < dark) continue;
+    toLab(r, g, b);
+    if (!(LAB[0] > bar)) continue;
+    L[i] = LAB[0];
+    const da = LAB[1] - 128, db = LAB[2] - 128;
+    if (da * da + db * db < 256) mask[y * W + (x >> 5)] |= 1 << (x & 31);
   }
-  return { L, A, B };
+  return { L, mask };
 }
 
 /* --------------------------------------------------------------- measuring */
 
-function measure(data, w, h, paper) {
-  const n = w * h;
-  const lum = new Float32Array(n);
-  for (let i = 0, p = 0; i < n; i++, p += 4)
-    lum[i] = (data[p] + data[p + 1] + data[p + 2]) / 3;
+/* A frame to be measured, and the helpers that hold it: each keeps one band of
+   rows, plus the few either side that a window centred on the band's own rows
+   reaches into. Everything here works on bands because there are up to seven
+   measuring passes to a photo, and a phone has cores to spare. */
+const MARGIN = 4;
+async function holdFrame(data, w, h) {
+  const team = startHelpers();
+  const bands = team.map((call, k) => {
+    const y0 = Math.round(h * k / team.length), y1 = Math.round(h * (k + 1) / team.length);
+    return { call, y0, y1, top: Math.max(0, y0 - MARGIN), end: Math.min(h, y1 + MARGIN) };
+  });
+  const frame = { data, w, h, ask: (job, args) => Promise.all(bands.map(b => b.call(job, args(b)))) };
+  await frame.ask("hold", ({ y0, y1, top, end }) =>
+    ({ w, h: end - top, top, y0: y0 - top, y1: y1 - top, data: data.slice(top * w * 4, end * w * 4) }));
+  return frame;
+}
+const joined = (Type, parts) => {
+  const out = new Type(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) { out.set(p, at); at += p.length; }
+  return out;
+};
 
-  const { sd } = boxStats(lum, w, h, 4);              // 9x9 window, as in the Python
-  const stride = Math.max(1, Math.floor(n / 60000));
-  const lumHi = percentile(lum, 80, stride);
-  const sdLo  = percentile(sd, 25, stride);
-  const lumLo = percentile(lum, 0.5, stride);
-
-  let br = 0, bg = 0, bb = 0, bn = 0;                 // black: darkest 0.5%
-  let bright = 0, clipped = 0;
-  for (let i = 0, p = 0; i < n; i++, p += 4) {
-    const mx = Math.max(data[p], data[p + 1], data[p + 2]);
-    if (lum[i] > lumHi) { bright++; if (mx >= 250) clipped++; }
-    if (lum[i] < lumLo) { br += toLinear(data[p]); bg += toLinear(data[p + 1]); bb += toLinear(data[p + 2]); bn++; }
+/* One measuring pass over a band's own rows y0..y1: how many pixels are bright,
+   which of those are unclipped (left in `cand`), the local spread of each (left in
+   `sd`), and the colours of the darkest, as counts per byte value. */
+function readLevels({ data, w, h, top, y0, y1, lum, sd, cand }, { lut: [lr, lg, lb], stride, lumLo, lumHi }) {
+  const [cr, cg, cb] = [lr, lg, lb].map(t => Uint8Array.from(t, v => v >= 250 ? 1 : 0));   // clipped
+  const below = new Int32Array(768), floor = new Int32Array(768);
+  const first = (stride - (top + y0) * w % stride) % stride + y0 * w, spread = [];
+  let next = first;                                   // sampled pixel to come
+  let bright = 0, nc = 0;
+  // `sd` is the spread in a 9x9 window, as in the Python, by running sums: each
+  // step adds the row or column coming in and drops the one going out. The
+  // luminance is read R rows ahead of it, so nothing leaves the cache in between.
+  const R = MARGIN, c1 = new Float64Array(w), c2 = new Float64Array(w);
+  for (let y = -R; y < y1; y++) {
+    if (y + R < h) {
+      const from = (y + R) * w, to = from + w;
+      for (let i = from, p = from * 4; i < to; i++, p += 4)
+        lum[i] = (lr[data[p]] + lg[data[p + 1]] + lb[data[p + 2]]) / 3;
+      if (y + R >= y0 && y + R < y1) for (let i = from; i < to; i++) {
+        const v = lum[i], p = i * 4;
+        if (v > lumHi) {
+          bright++;
+          if (!(cr[data[p]] | cg[data[p + 1]] | cb[data[p + 2]])) cand[nc++] = i;
+        } else if (v <= lumLo) {
+          const count = v < lumLo ? below : floor;
+          count[data[p]]++; count[256 + data[p + 1]]++; count[512 + data[p + 2]]++;
+        }
+      }
+      for (let x = 0, i = from; x < w; x++, i++) { const v = lum[i]; c1[x] += v; c2[x] += v * v; }
+    }
+    if (y < 0) continue;
+    if (y > R) for (let x = 0, i = (y - R - 1) * w; x < w; x++, i++) { const v = lum[i]; c1[x] -= v; c2[x] -= v * v; }
+    if (y < y0) continue;
+    const ny = Math.min(h, y + R + 1) - Math.max(0, y - R), row = y * w;
+    let s1 = 0, s2 = 0;
+    for (let x = 0; x < R && x < w; x++) { s1 += c1[x]; s2 += c2[x]; }
+    for (let x = 0; x < w; x++) {
+      if (x + R < w) { s1 += c1[x + R]; s2 += c2[x + R]; }
+      if (x > R) { s1 -= c1[x - R - 1]; s2 -= c2[x - R - 1]; }
+      // only the bright pixels and the sample are ever asked for theirs
+      const i = row + x;
+      if (i === next) next += stride; else if (!(lum[i] > lumHi)) continue;
+      const m = ny * (Math.min(w, x + R + 1) - Math.max(0, x - R));
+      const mean = s1 / m, v = s2 / m - mean * mean;
+      sd[i] = v > 0 ? Math.sqrt(v) : 0;
+    }
   }
+  for (let i = first; i < y1 * w; i += stride) spread.push(sd[i]);
+  return { bright, nc, below, floor, spread: Float32Array.from(spread) };
+}
+
+/* The colours of the bright unclipped pixels, counted per byte value and apart for
+   each kind: + 1 if smooth, + 2 if on the prints' own paper. */
+function readWhites({ data, nc, sd, cand, paper }, { sdLo }) {
+  const count = new Int32Array(4 * 768);
+  for (let k = 0; k < nc; k++) {
+    const i = cand[k], p = i * 4, at = 768 * ((sd[i] < sdLo ? 1 : 0) + (paper && paper[i] ? 2 : 0));
+    count[at + data[p]]++; count[at + 256 + data[p + 1]]++; count[at + 512 + data[p + 2]]++;
+  }
+  return count;
+}
+
+const AS_IS = [0, 1, 2].map(() => Float32Array.from({ length: 256 }, (_, i) => i));
+
+/* The white and black references of a held frame, read through `lut`: the same
+   answer as measuring the corrected frame, without having to make one. */
+async function measure({ data, w, h, paper, ask }, lut = AS_IS) {
+  const n = w * h, [lr, lg, lb] = lut;
+  const stride = Math.max(1, Math.floor(n / 60000));
+  const sample = new Float32Array(Math.ceil(n / stride));
+  for (let k = 0, p = 0; k < sample.length; k++, p += 4 * stride)
+    sample[k] = (lr[data[p]] + lg[data[p + 1]] + lb[data[p + 2]]) / 3;
+  const lumHi = percentile(sample, 80), lumLo = percentile(sample, 0.5);
+
+  const total = (lists, pick = v => v) => {
+    const out = new Int32Array(pick(lists[0]).length);
+    for (const l of lists) { const c = pick(l); for (let i = 0; i < c.length; i++) out[i] += c[i]; }
+    return out;
+  };
+  const size = count => { let m = 0; for (let v = 0; v < 256; v++) m += count[v]; return m; };
+
+  const read = await ask("levels", () => ({ lut, stride, lumLo, lumHi }));
+  const bright = read.reduce((m, r) => m + r.bright, 0), clipped = bright - read.reduce((m, r) => m + r.nc, 0);
+  const sdLo = percentile(joined(Float32Array, read.map(r => r.spread)), 25);
+
+  // black: darkest 0.5%
+  let dark = total(read, r => r.below);
   // A frame with enough pure black piles it onto the minimum until it *is* the
-  // 0.5th percentile, and the strict less-than above matches nothing --
+  // 0.5th percentile, and the strict less-than behind `below` matches nothing --
   // 082626201 is 1.7% lum 0, and the page refused it as "couldn't find a white
   // border" while checleaner.py ran it. Empty means lumLo is the minimum, so
   // this is checleaner.py's `lum <= lum.min()`. Only as a fallback, though, not
   // Python's `<=` throughout: when this was calibrated a blanket <= dragged the
   // 2.2 black down to 1.1 on an ordinary frame.
-  if (!bn)
-    for (let i = 0, p = 0; i < n; i++, p += 4)
-      if (lum[i] <= lumLo) { br += toLinear(data[p]); bg += toLinear(data[p + 1]); bb += toLinear(data[p + 2]); bn++; }
+  if (!size(dark)) dark = total(read, r => r.floor);
 
-  // white: bright, smooth, unclipped -- kept as indices so the mask can be
-  // narrowed afterwards without rebuilding it
-  const white = (smooth, onPaper) => {
-    const idx = [];
-    for (let i = 0, p = 0; i < n; i++, p += 4) {
-      if (lum[i] <= lumHi) continue;
-      if (Math.max(data[p], data[p + 1], data[p + 2]) >= 250) continue;
-      if (smooth && sd[i] >= sdLo) continue;
-      if (onPaper && !onPaper[i]) continue;
-      idx.push(i);
-    }
-    return idx;
-  };
-  let smooth = true;
-  let wi = white(true, null);
-  if (wi.length < 400) { smooth = false; wi = white(false, null); }   // tiny border
+  // white: bright, unclipped, and smooth unless that leaves too little to go on
+  const kinds = total(await ask("whites", () => ({ sdLo })));
+  const white = need => total([0, 1, 2, 3].filter(k => (k & need) === need)
+    .map(k => kinds.subarray(k * 768, (k + 1) * 768)));
+  let smooth = 1, border = white(smooth);
+  if (size(border) < 400) { smooth = 0; border = white(0); }          // tiny border
   // Confine the anchor to the prints' own paper. "Brightest smooth region" only
   // means "the paper border" while the background is darker than the border --
   // that is a fact about the walnut desk, not about the pipeline. On a pale
@@ -387,21 +547,23 @@ function measure(data, w, h, paper) {
   // is noisier than the frame-wide read. Port of measure(..., paper=) -- see
   // docs/PIPELINE.md § 1, where this is measured as a no-op on the walnut.
   if (paper) {
-    const confined = white(smooth, paper);
-    if (confined.length >= 400) wi = confined;
+    const confined = white(smooth + 2);
+    if (size(confined) >= 400) border = confined;
   }
-  if (!wi.length || !bn) return null;
+  const nw = size(border), nb = size(dark);
+  if (!nw || !nb) return null;
 
-  const chan = c => {
-    const v = new Array(wi.length);
-    for (let k = 0; k < wi.length; k++) v[k] = data[wi[k] * 4 + c];
-    return toLinear(medianOf(v));
+  const median = c => {
+    const t = lut[c], order = Array.from(t.keys()).sort((a, b) => t[a] - t[b]);
+    const at = k => { for (const v of order) if ((k -= border[c * 256 + v]) < 0) return t[v]; };
+    return toLinear(nw % 2 ? at((nw - 1) >> 1) : 0.5 * (at(nw / 2 - 1) + at(nw / 2)));
   };
-  return {
-    white: [chan(0), chan(1), chan(2)],
-    black: [br / bn, bg / bn, bb / bn],
-    clipped: bright ? clipped / bright : 0,
+  const mean = c => {
+    let sum = 0;
+    for (let v = 0; v < 256; v++) sum += dark[c * 256 + v] * toLinear(lut[c][v]);
+    return sum / nb;
   };
+  return { white: [0, 1, 2].map(median), black: [0, 1, 2].map(mean), clipped: bright ? clipped / bright : 0 };
 }
 
 /* Per-channel gain+offset in linear light, iterated because applying the
@@ -414,26 +576,18 @@ function measure(data, w, h, paper) {
    each extra nudge puts more of the border over the 250 clip until the white
    reference falls through to something darker (022356313 came out at twice the
    gain it needed). */
-function solveLevels(data, w, h, m0, paper) {
+async function solveLevels(frame, m0) {
   const wt = toLinear(WHITE_TARGET), bt = toLinear(BLACK_TARGET);
   let W = [wt, wt, wt], B = [bt, bt, bt], gain = [1, 1, 1], off = [0, 0, 0];
   let best = null;
-  const scratch = new Float32Array(data.length);
   for (let it = 0; it < 6; it++) {
     for (let c = 0; c < 3; c++) {
       gain[c] = (W[c] - B[c]) / (m0.white[c] - m0.black[c]);
       off[c]  = B[c] - gain[c] * m0.black[c];
     }
-    const lut = curves(gain, off);
-    for (let p = 0; p < data.length; p += 4) {
-      scratch[p]     = lut[0][data[p]];
-      scratch[p + 1] = lut[1][data[p + 1]];
-      scratch[p + 2] = lut[2][data[p + 2]];
-      scratch[p + 3] = 255;
-    }
     // same mask the targets were measured with, or the loop chases an anchor
     // taken somewhere else and never converges
-    const got = measure(scratch, w, h, paper);
+    const got = await measure(frame, curves(gain, off));
     if (!got) break;
     let done = true, miss = 0;
     for (let c = 0; c < 3; c++) {
@@ -496,59 +650,94 @@ function clipToBox(poly, [x0, y0, x1, y1]) {
   return flat;
 }
 
-/* Visit every pixel of `mask` 4-connected to `start`, marking each in `seen`,
-   and return how many there were. `stack` is scratch, at least as long as the
-   mask; the caller owns it so labelling many components allocates it once. */
-function flood(mask, w, h, start, seen, stack, visit) {
-  let top = 0, count = 0;
-  stack[top++] = start; seen[start] = 1;
-  while (top) {
-    const i = stack[--top], x = i % w, y = (i / w) | 0;
-    count++;
-    if (visit) visit(i, x, y);
-    if (x > 0     && mask[i - 1] && !seen[i - 1]) { seen[i - 1] = 1; stack[top++] = i - 1; }
-    if (x < w - 1 && mask[i + 1] && !seen[i + 1]) { seen[i + 1] = 1; stack[top++] = i + 1; }
-    if (y > 0     && mask[i - w] && !seen[i - w]) { seen[i - w] = 1; stack[top++] = i - w; }
-    if (y < h - 1 && mask[i + w] && !seen[i + w]) { seen[i + w] = 1; stack[top++] = i + w; }
-  }
-  return count;
-}
-
-/* One-dimensional box blur over a float plane, horizontal or vertical. */
-function boxBlur(src, w, h, r, horiz) {
-  const out = new Float32Array(src.length);
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    let s = 0, c = 0;
-    for (let d = -r; d <= r; d++) {
-      const xx = horiz ? x + d : x, yy = horiz ? y : y + d;
-      if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
-      s += src[yy * w + xx]; c++;
+/* The 4-connected components of a packed mask, in the raster order of their
+   first pixels: { count, bbox, runs }, with runs a flat [y, x0, x1, ...] of the
+   horizontal runs each is made of. Joining runs is much less work than visiting
+   pixels, and a run's two ends are the only pixels a hull can turn on. */
+function components(P, w, h) {
+  const W = (w + 31) >> 5, Y = [], X0 = [], X1 = [], up = [];
+  const root = i => { while (up[i] !== i) i = up[i] = up[up[i]]; return i; };
+  let a = 0, b = 0;                                   // the previous row's runs
+  for (let y = 0; y < h; y++) {
+    const from = Y.length;
+    let open = -1;
+    for (let k = 0; k <= W; k++) {
+      // each pass takes the next pixel where the row changes over
+      let v = k < W ? P[y * W + k] : 0, x = k * 32;
+      let flips = open < 0 ? v : ~v;
+      while (flips) {
+        const at = 31 - Math.clz32(flips & -flips), keep = at === 31 ? 0 : -1 << (at + 1);
+        if (open < 0) open = x + at;
+        else { Y.push(y); X0.push(open); X1.push(x + at - 1); up.push(up.length); open = -1; }
+        flips = (open < 0 ? v : ~v) & keep;
+      }
     }
-    out[y * w + x] = s / c;
+    for (let id = from; id < Y.length; id++) {
+      while (a < b && X1[a] < X0[id]) a++;
+      for (let k = a; k < b && X0[k] <= X1[id]; k++) {
+        const p = root(k), q = root(id);
+        if (p < q) up[q] = p; else up[p] = q;         // the earliest run leads
+      }
+    }
+    a = from; b = Y.length;
+  }
+  const out = [], of = new Map();
+  for (let i = 0; i < Y.length; i++) {
+    const r = root(i), y = Y[i], x0 = X0[i], x1 = X1[i];
+    let c = of.get(r);
+    if (!c) { of.set(r, c = { count: 0, bbox: [w, h, -1, -1], runs: [] }); out.push(c); }
+    const bb = c.bbox;
+    c.count += x1 - x0 + 1;
+    if (x0 < bb[0]) bb[0] = x0; if (x1 > bb[2]) bb[2] = x1;
+    if (y < bb[1]) bb[1] = y; if (y > bb[3]) bb[3] = y;
+    c.runs.push(y, x0, x1);
   }
   return out;
 }
 
-function sheenFreeBox(label, raw, edge, w, h, blob) {
-  const n = w * h, id = blob.id;
+/* Scharr magnitude at a pixel, on a *lightly* blurred 0-255 grey, deliberately
+   not on the L that segments paper: that one is blurred hard enough to flatten
+   exactly the edge crispness this has to measure — measured on it, sheen and
+   card scored 53-281 with no gap between them. Only sheenFreeBox() asks, about a
+   few thousand pixels of rim, so the 5x5 blur is worked out as it is needed. */
+function edgeStrength(data, w, h) {
+  const across = new Float32Array(w * h), gray = new Float32Array(w * h);   // 0 = not yet
+  const along = (x, y) => {
+    const i = y * w + x;
+    if (across[i]) return across[i];
+    const a = Math.max(0, x - 2), b = Math.min(w - 1, x + 2);
+    let s = 0;
+    for (let u = a, p = (y * w + a) * 4; u <= b; u++, p += 4)
+      s += Math.fround(0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2]);
+    return across[i] = s / (b - a + 1);
+  };
+  const at = (x, y) => {
+    const i = y * w + x;
+    if (gray[i]) return gray[i];
+    const a = Math.max(0, y - 2), b = Math.min(h - 1, y + 2);
+    let s = 0;
+    for (let v = a; v <= b; v++) s += along(x, v);
+    gray[i] = s / (b - a + 1);
+    return gray[i];
+  };
+  return (x, y) => {
+    if (x < 1 || x >= w - 1 || y < 1 || y >= h - 1) return 0;
+    const nw = at(x - 1, y - 1), ne = at(x + 1, y - 1), sw = at(x - 1, y + 1), se = at(x + 1, y + 1);
+    const gx = (ne + 3 * at(x + 1, y) + se) - (nw + 3 * at(x - 1, y) + sw);
+    const gy = (sw + 3 * at(x, y + 1) + se) - (nw + 3 * at(x, y - 1) + ne);
+    return Math.sqrt(gx * gx + gy * gy);
+  };
+}
+
+function sheenFreeBox(raw, edge, w, h, blob) {
   const [bx0, by0, bx1, by1] = blob.bbox;
-  const mine = new Uint8Array(n);
-  let any = 0;
-  for (let i = 0; i < n; i++) if (label[i] === id && raw[i]) { mine[i] = 1; any++; }
-  if (!any) return null;
+  const mine = blob.bits.map((v, i) => v & raw[i]);
 
   // Erode to part pieces that merely touch, then measure each piece grown back
   // to its true extent — the boundary of an eroded piece sits in flat paper and
   // scores low no matter what it is.
-  const er = morph(mine, w, h, SHEEN_ERODE, "e");
-  const seen = new Uint8Array(n), stack = new Int32Array(n);
-  const pieces = [];
-  for (let s = 0; s < n; s++) {
-    if (!er[s] || seen[s]) continue;
-    const idx = [];
-    flood(er, w, h, s, seen, stack, i => idx.push(i));
-    if (idx.length >= SHEEN_MIN_AREA * n) pieces.push(idx);
-  }
+  const pieces = components(erodeBits(mine, w, h, SHEEN_ERODE), w, h)
+    .filter(c => c.count >= SHEEN_MIN_AREA * w * h);
   if (pieces.length < 2) return null;
 
   // Subtract what is *proven* to be sheen rather than keeping what is proven to
@@ -556,38 +745,24 @@ function sheenFreeBox(label, raw, edge, w, h, blob) {
   // judge — including the thin wedge a tilted card makes at a corner.
   let cx0 = w, cy0 = h, cx1 = -1, cy1 = -1;     // extent of the card pieces
   let sx0 = w, sy0 = h, sx1 = -1, sy1 = -1;     // extent of the sheen pieces
-  // Every piece is grown and rimmed inside its *own* padded bounding box, not
-  // across the frame: full-frame morphology per piece is what made a 66-photo
-  // sweep time out, and a piece only ever grows by SHEEN_ERODE + 1 anyway.
-  for (const idx of pieces) {
-    let px0 = w, py0 = h, px1 = -1, py1 = -1;
-    for (const i of idx) {
-      const x = i % w, y = (i / w) | 0;
-      if (x < px0) px0 = x; if (x > px1) px1 = x;
-      if (y < py0) py0 = y; if (y > py1) py1 = y;
-    }
-    const pad = SHEEN_ERODE + 2;
-    const ox = Math.max(0, px0 - pad), oy = Math.max(0, py0 - pad);
-    const ex = Math.min(w - 1, px1 + pad), ey = Math.min(h - 1, py1 + pad);
-    const sw = ex - ox + 1, sh = ey - oy + 1;
-    const one = new Uint8Array(sw * sh);
-    for (const i of idx) one[((i / w | 0) - oy) * sw + (i % w - ox)] = 1;
-    const grown = morph(one, sw, sh, SHEEN_ERODE, "d");
-    for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++)
-      if (grown[y * sw + x] && !mine[(y + oy) * w + x + ox]) grown[y * sw + x] = 0;
-    const rim = morph(grown, sw, sh, 1, "d");
-    let sum = 0, cnt = 0;
-    for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) {
-      const j = y * sw + x;
-      if (rim[j] && !grown[j]) { sum += edge[(y + oy) * w + x + ox]; cnt++; }
+  const W = (w + 31) >> 5;
+  for (const { runs } of pieces) {
+    const grown = dilateBits(runBits(runs, w, h), w, h, SHEEN_ERODE).map((v, i) => v & mine[i]);
+    const rim = dilateBits(grown, w, h, 1);
+    let sum = 0, cnt = 0, x0 = w, y0 = h, x1 = -1, y1 = -1;
+    for (let i = 0; i < rim.length; i++) {
+      if (!rim[i]) continue;
+      const y = (i / W) | 0, x = (i % W) * 32, g = grown[i];
+      for (let v = rim[i] & ~g; v; v &= v - 1) { sum += edge(x + 31 - Math.clz32(v & -v), y); cnt++; }
+      if (!g) continue;
+      x0 = Math.min(x0, x + 31 - Math.clz32(g & -g)); x1 = Math.max(x1, x + 31 - Math.clz32(g));
+      y0 = Math.min(y0, y); y1 = y;
     }
     if (!cnt) continue;
-    const card = sum / cnt >= CARD_EDGE_SHARP;
-    for (let j = 0; j < grown.length; j++) {
-      if (!grown[j]) continue;
-      const x = (j % sw) + ox, y = ((j / sw) | 0) + oy;
-      if (card) { if (x < cx0) cx0 = x; if (x > cx1) cx1 = x; if (y < cy0) cy0 = y; if (y > cy1) cy1 = y; }
-      else      { if (x < sx0) sx0 = x; if (x > sx1) sx1 = x; if (y < sy0) sy0 = y; if (y > sy1) sy1 = y; }
+    if (sum / cnt >= CARD_EDGE_SHARP) {
+      cx0 = Math.min(cx0, x0); cx1 = Math.max(cx1, x1); cy0 = Math.min(cy0, y0); cy1 = Math.max(cy1, y1);
+    } else {
+      sx0 = Math.min(sx0, x0); sx1 = Math.max(sx1, x1); sy0 = Math.min(sy0, y0); sy1 = Math.max(sy1, y1);
     }
   }
   if (cx1 < 0 || sx1 < 0) return null;          // nothing to cut: blob stands
@@ -607,33 +782,22 @@ function sheenFreeBox(label, raw, edge, w, h, blob) {
   return [x0, y0, x1, y1];
 }
 
-/* The print-sized blobs of a paper mask, photo windows bridged, largest first. */
+/* The print-sized blobs of a packed paper mask, photo windows bridged, largest first. */
 function paperBlobs(mask, w, h) {
   const n = w * h;
   // close wide enough to bridge the photo window, then open to shed highlights
-  const cleaned = open(close(mask, w, h, 21), w, h, 8);
-  const seen = new Uint8Array(n);
+  const closed = erodeBits(dilateBits(mask, w, h, 21), w, h, 21), cleaned = openBits(closed, w, h, 8);
   const label = new Int32Array(n);          // 0 = background, else blob id (1-based)
-  const stack = new Int32Array(n);
   const blobs = [];
-  let nextId = 0;
-  for (let s = 0; s < n; s++) {
-    if (!cleaned[s] || seen[s]) continue;
-    // one id per component, whether or not it survives the size test below --
-    // numbering from blobs.length would hand a rejected component's id to the
-    // next one, and `label` is read back (countWindows, sheenFreeBox, the paper
-    // mask) as if ids were unique
-    const id = ++nextId;
-    let bx0 = w, by0 = h, bx1 = -1, by1 = -1;
-    const pts = [];
-    const count = flood(cleaned, w, h, s, seen, stack, (i, x, y) => {
-      label[i] = id;
-      if (x < bx0) bx0 = x; if (x > bx1) bx1 = x;
-      if (y < by0) by0 = y; if (y > by1) by1 = y;
-      if (x === 0 || y === 0 || x === w - 1 || y === h - 1 || !cleaned[i - 1] ||
-          !cleaned[i + 1] || !cleaned[i - w] || !cleaned[i + w]) pts.push(x, y);
-    });
-    if (count > 0.03 * n) blobs.push({ count, pts, id, bbox: [bx0, by0, bx1, by1] });
+  for (const { count, bbox, runs } of components(cleaned, w, h)) {
+    if (!(count > 0.03 * n)) continue;
+    const id = blobs.length + 1, pts = [];
+    for (let k = 0; k < runs.length; k += 3) {
+      const y = runs[k], x0 = runs[k + 1], x1 = runs[k + 2];
+      label.fill(id, y * w + x0, y * w + x1 + 1);
+      pts.push(x0, y, x1, y);
+    }
+    blobs.push({ count, pts, id, bbox, bits: runBits(runs, w, h) });
   }
   blobs.sort((a, b) => b.count - a.count);
   return { label, blobs };
@@ -713,10 +877,12 @@ function singleGate(d) {
    neighbours drops out exactly as desk does, so a card has to be left with its
    four corners, and what was dropped has to be dim and hold no photo window.
    Port of checleaner.py's _paper_only_detection(). */
-function paperOnlyFit(bright, neutral, raw, paper, w, h) {
+function paperOnlyFit(blur, hi, raw, paper, w, h) {
+  const { L, mask } = paperMask(blur, w, 0, h, hi);
   const n = w * h, strict = new Uint8Array(n);
-  for (let i = 0; i < n; i++) strict[i] = bright[i] > PAPER_STRICT && neutral[i] ? 1 : 0;
-  const { label, blobs } = paperBlobs(open(strict, w, h, 4), w, h);
+  for (let i = 0; i < n; i++) strict[i] = Math.fround(L[i] / hi) > PAPER_STRICT ? 1 : 0;
+  const near = packBits(strict, w, h).map((v, i) => v & mask[i]);
+  const { label, blobs } = paperBlobs(openBits(near, w, h, 4), w, h);
   if (!blobs.length) return null;
   const { id, bbox } = blobs[0];
   const fit = cardFit(pairsOf(traceContour(i => label[i] === id, w, h, bbox)));
@@ -732,26 +898,25 @@ function paperOnlyFit(bright, neutral, raw, paper, w, h) {
     }
     if (!pos || !neg) inQuad[y * w + x] = 1;
   }
-  const card = morph(inQuad, w, h, 4, "d");                    // and its soft rim
+  const card = dilateBits(packBits(inQuad, w, h), w, h, 4);    // and its soft rim
   let total = 0, cut = 0;
   const dropped = [];
   for (let i = 0; i < n; i++) if (paper[i]) {
     total++;
-    if (card[i]) continue;
+    const x = i % w, y = (i / w) | 0;
+    if (bitAt(card, w, x, y)) continue;
     cut++;
-    if (raw[i]) dropped.push(bright[i]);
+    if (bitAt(raw, w, x, y)) dropped.push(Math.fround(L[i] / hi));
   }
   if (cut < DESK_CUT_MIN * total || !dropped.length || medianOf(dropped) >= DESK_DIM) return null;
   // judged before the close, which fills a window in as readily as a gap
   let x0 = w, y0 = h, x1 = -1, y1 = -1;
-  const kept = new Int32Array(n);
-  for (let i = 0; i < n; i++) if (raw[i] || card[i]) {
-    const x = i % w, y = (i / w) | 0;
-    kept[i] = 1;
+  const kept = raw.map((v, i) => v | card[i]);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (bitAt(kept, w, x, y)) {
     if (x < x0) x0 = x; if (x > x1) x1 = x;
     if (y < y0) y0 = y; if (y > y1) y1 = y;
   }
-  return countWindows(kept, w, 1, [x0, y0, x1, y1]).windows ? null : fit;
+  return countWindows(kept, w, h, [x0, y0, x1, y1]).windows ? null : fit;
 }
 
 /* Find the card by its white paper frame.
@@ -761,43 +926,17 @@ function paperOnlyFit(bright, neutral, raw, paper, w, h) {
    dark and as warm as walnut, so the mask comes out as a hollow frame and any
    bright patch of desk merges into it. The paper border is the more distinctive
    feature: bright AND near-neutral, which desk never is. */
-function detectPrint(data, w, h) {
+async function detectPrint({ data, w, h, ask }) {
   const n = w * h;
-  const { L, A, B } = toLab(blurRGBA(data, w, h, 3), w, h);
-
-  const sample = [];
-  for (let i = 0; i < n; i += 7) sample.push(L[i]);
-  sample.sort((a, b) => a - b);
-  const hi = sample[Math.floor(0.99 * (sample.length - 1))];
-
-  const mask = new Uint8Array(n), neutral = new Uint8Array(n);
-  for (let i = 0; i < n; i++) {
-    neutral[i] = Math.hypot(A[i] - 128, B[i] - 128) < 16 ? 1 : 0;
-    mask[i] = L[i] > 0.62 * hi && neutral[i];
-  }
+  const hi = whiteOf(joined(Float32Array, await ask("blur", () => ({ r: 3, stride: 7 }))));
+  const bands = await ask("paper", () => ({ hi }));
+  const blur = joined(Uint8ClampedArray, bands.map(b => b.blur)), mask = joined(Int32Array, bands.map(b => b.mask));
   // The same test before the close bridges anything, plus the edge strength of
   // the frame -- both only for sheenFreeBox(), which needs to see the paper as
   // separate pieces and to judge how crisply each one ends.
-  const raw = open(mask, w, h, 4);
-  // Scharr magnitude on a *lightly* blurred 0-255 grey, deliberately not on the
-  // `L` above: that one is blurred hard enough to segment paper, which flattens
-  // exactly the edge crispness this has to measure — measured on it, sheen and
-  // card scored 53-281 with no gap between them.
-  const g0 = new Float32Array(n);
-  for (let i = 0; i < n; i++)
-    g0[i] = 0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2];
-  const gray = boxBlur(boxBlur(g0, w, h, 2, true), w, h, 2, false);
-  const edge = new Float32Array(n);
-  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
-    const i = y * w + x;
-    const gx = (gray[i - w + 1] + 3 * gray[i + 1] + gray[i + w + 1])
-             - (gray[i - w - 1] + 3 * gray[i - 1] + gray[i + w - 1]);
-    const gy = (gray[i + w - 1] + 3 * gray[i + w] + gray[i + w + 1])
-             - (gray[i - w - 1] + 3 * gray[i - w] + gray[i - w + 1]);
-    edge[i] = Math.hypot(gx, gy);
-  }
+  const raw = openBits(mask, w, h, 4), edge = edgeStrength(data, w, h);
   const { label, blobs } = paperBlobs(mask, w, h);
-  if (!blobs.length) return { quad: null, blobs: 0, all: [], windows: 0, paper: null };
+  if (!blobs.length) return { quad: null, blobs: 0, all: [], windows: 0, paper: null, blur };
 
   // Cut off any desk sheen the close welded onto a blob — but only for the
   // outlines align() crops from, never for the single-vs-multi decision below.
@@ -807,8 +946,9 @@ function detectPrint(data, w, h) {
   // The outline is *clipped* against the box, not clamped into it: clamping
   // folds every outlying corner onto the box's own sides, squaring off a tilted
   // pile that the rectangle fit then has to circumscribe.
-  const trimmed = blobs.map(bl => {
-    const box = sheenFreeBox(label, raw, edge, w, h, bl);
+  const boxes = blobs.map(bl => sheenFreeBox(raw, edge, w, h, bl));
+  const trimmed = blobs.map((bl, k) => {
+    const box = boxes[k];
     if (!box) return bl.pts;
     const clipped = clipToBox(convexHull(bl.pts), box);
     return clipped.length >= 6 ? clipped : bl.pts;
@@ -838,7 +978,7 @@ function detectPrint(data, w, h) {
   const biggest = Math.max(...all.map(d => d.area));
   const cards = all.filter(d => d.area >= 0.25 * biggest || d.fill >= PRINT_FILL);
   if (cards.length) all = cards;
-  const { windows } = countWindows(label, w, blobs[0].id, blobs[0].bbox);
+  const { windows } = countWindows(blobs[0].bits, w, h, blobs[0].bbox);
   // fill measured on the hull, so a frame with an unfilled middle still scores 1.
   // solidity is the traced outer boundary's own area over its hull's -- the
   // literal cv2.contourArea(contour) / cv2.contourArea(hull) checleaner.py uses.
@@ -861,14 +1001,12 @@ function detectPrint(data, w, h) {
     const hu = convexHull(blobs[i].pts), rc = minAreaRect(hu);
     if (polyArea(hu) / rc.area >= PRINT_FILL) nBlobs++;
   }
-  // Every print-sized blob as a flat mask, for measure()'s white anchor. All of
+  // Every print-sized blob, which is all that gets labelled, for measure()'s white anchor. All of
   // them, not the glare-filtered `all` -- this matches Python's paper_mask(),
   // which is built from _segment_prints' `big` before detect_all_prints does any
   // filtering. Untrimmed too: the sheen cut serves the crop, and a sheen that
   // reads as paper here would only be paper-coloured anyway.
-  const ids = new Set(blobs.map(b => b.id));
-  const paper = new Uint8Array(n);
-  for (let i = 0; i < n; i++) if (ids.has(label[i])) paper[i] = 1;
+  const paper = label;
 
   // A second reading of the largest blob with any welded-on glare cut off, for
   // singleFit() to fall back on. Not a replacement: see the comment on `trimmed`
@@ -878,7 +1016,7 @@ function detectPrint(data, w, h) {
   // would wave anything through. Same shape checleaner.py measures in
   // _trimmed_detection().
   let sheenFree = null;
-  const box0 = sheenFreeBox(label, raw, edge, w, h, blobs[0]);
+  const box0 = boxes[0];
   if (box0) {
     const [gx0, gy0, gx1, gy1] = box0;
     const insideBox = i => {
@@ -889,14 +1027,14 @@ function detectPrint(data, w, h) {
     const cut = cardFit(pairsOf(traceContour(insideBox, w, h,
                                 [gx0, gy0, Math.min(gx1, w - 1), Math.min(gy1, h - 1)])));
     if (cut) sheenFree = { ...cut, blobs: nBlobs,
-                           windows: countWindows(label, w, blobs[0].id, box0).windows };
+                           windows: countWindows(blobs[0].bits, w, h, box0).windows };
   }
 
   // Only ever asked for once everything above has failed, so it is a function:
   // it costs a second segmentation, which most photos never need.
-  const paperOnly = () => paperOnlyFit(L.map(v => v / hi), neutral, raw, paper, w, h);
+  const paperOnly = () => paperOnlyFit(blur, hi, raw, paper, w, h);
 
-  return { ...cardFit(rings[0]), blobs: nBlobs, all, windows, paper, sheenFree, paperOnly };
+  return { ...cardFit(rings[0]), blobs: nBlobs, all, windows, paper, sheenFree, paperOnly, blur };
 }
 
 /* How many photo windows a paper blob encloses -- port of
@@ -909,28 +1047,14 @@ function detectPrint(data, w, h) {
    higher. See checleaner.py's docstring for the numbers MULTI_WINDOWS is
    built on -- the same threshold is used here.
 
-   The flood fill seeds from a padded border, not the bbox corner: the corner
-   of a tilted blob's own bbox can be *inside* the blob, and seeding there
-   would mark the wrong region as exterior. */
-function countWindows(label, w, blobId, bbox) {
-  const [bx0, by0, bx1, by1] = bbox;
-  const bw = bx1 - bx0 + 1, bh = by1 - by0 + 1;
-  const pw = bw + 2, ph = bh + 2;
-  const notPaper = new Uint8Array(pw * ph);
-  notPaper.fill(1);
-  for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++)
-    if (label[(by0 + y) * w + (bx0 + x)] === blobId) notPaper[(y + 1) * pw + (x + 1)] = 0;
-
-  const stack = new Int32Array(pw * ph), outside = new Uint8Array(pw * ph);
-  flood(notPaper, pw, ph, 0, outside, stack);
-  const holes = notPaper.map((v, i) => v && !outside[i] ? 1 : 0);
-
-  const seen = new Uint8Array(pw * ph);
-  const areaMin = 0.005 * bw * bh;
-  let n = 0;
-  for (let s = 0; s < pw * ph; s++)
-    if (holes[s] && !seen[s] && flood(holes, pw, ph, s, seen, stack) > areaMin) n++;
-  return { windows: n };
+   A gap that reaches the box's edge is open to the outside, not enclosed. */
+function countWindows(P, w, h, [bx0, by0, bx1, by1]) {
+  const W = (w + 31) >> 5, gaps = new Int32Array(P.length);
+  for (let y = by0; y <= by1; y++) for (let k = bx0 >> 5; k <= bx1 >> 5; k++)
+    gaps[y * W + k] = ~P[y * W + k] & span(k, bx0, bx1);
+  const areaMin = 0.005 * (bx1 - bx0 + 1) * (by1 - by0 + 1);
+  return { windows: components(gaps, w, h).filter(({ count, bbox: [x0, y0, x1, y1] }) =>
+    count > areaMin && x0 > bx0 && y0 > by0 && x1 < bx1 && y1 < by1).length };
 }
 
 function polyArea(poly) {
@@ -1170,40 +1294,207 @@ function windQuad(quad) {
   return a > 0 ? quad.slice().reverse() : quad.slice();   // destination winds negative
 }
 
-/* Rectify `quad` out of a source canvas into an outW x outH canvas. */
-function warpQuad(srcCtx, sw, sh, quad, outW, outH, lut) {
-  const q = windQuad(quad);
-  const H = invert3(homography(q, [[0, 0], [0, outH - 1], [outW - 1, outH - 1], [outW - 1, 0]]));
-  const src = srcCtx.getImageData(0, 0, sw, sh).data;
-  const out = new ImageData(outW, outH);
-  const o = out.data;
-  for (let y = 0; y < outH; y++) {
-    for (let x = 0; x < outW; x++) {
-      const w_ = H[6] * x + H[7] * y + H[8];
-      const sx = (H[0] * x + H[1] * y + H[2]) / w_;
-      const sy = (H[3] * x + H[4] * y + H[5]) / w_;
-      const p = (y * outW + x) * 4;
-      if (sx < 0 || sy < 0 || sx >= sw - 1 || sy >= sh - 1) { o[p + 3] = 255; continue; }
-      const x0 = sx | 0, y0 = sy | 0, fx = sx - x0, fy = sy - y0;
-      const i00 = (y0 * sw + x0) * 4, i10 = i00 + 4, i01 = i00 + sw * 4, i11 = i01 + 4;
-      for (let c = 0; c < 3; c++) {
-        const v = src[i00 + c] * (1 - fx) * (1 - fy) + src[i10 + c] * fx * (1 - fy)
-                + src[i01 + c] * (1 - fx) * fy      + src[i11 + c] * fx * fy;
-        o[p + c] = lut ? lut[c][Math.round(v)] : v;
+/* Fill the rectangle [x0, x1) x [y0, y1) of a rectified crop `outW` wide. `H`
+   maps crop to photo, and `src` is the piece of the `sw` x `sh` photo that takes,
+   `rw` wide with its corner at (rx, ry). Packed pixels in and out; `out` starts at
+   row `top` of the crop, and samples up to `slack` px off the photo take its edge
+   rather than black. Runs in the helpers too, so it can't lean on anything
+   outside itself. */
+function warpInto(out, outW, [x0, y0, x1, y1], H, { px: src, rx, ry, rw, sw, sh }, top = 0, slack = 0) {
+  const [h0, h1, h2, h3, h4, h5, h6, h7, h8] = H;
+  // A levelled crop rounds down, as the canvas did that used to draw it: rounding to
+  // nearest put its paper half a level brighter than every one saved before.
+  const half = slack ? 0 : 0.5;
+  const xEnd = sw - 1, yEnd = sh - 1;
+  for (let y = y0; y < y1; y++) {
+    const b0 = h1 * y, b1 = h4 * y, b2 = h7 * y;
+    for (let x = x0, o = (y - top) * outW + x0; x < x1; x++, o++) {
+      const d = h6 * x + b2 + h8;
+      let sx = (h0 * x + b0 + h2) / d, sy = (h3 * x + b1 + h5) / d;
+      if (sx < 0 || sy < 0 || sx >= xEnd || sy >= yEnd) {
+        if (sx < -slack || sy < -slack || sx >= xEnd + slack || sy >= yEnd + slack) { out[o] = 0xff000000; continue; }
+        sx = Math.max(0, Math.min(xEnd - 1e-6, sx)); sy = Math.max(0, Math.min(yEnd - 1e-6, sy));
       }
-      o[p + 3] = 255;
+      const ix = sx | 0, iy = sy | 0, fx = sx - ix, fy = sy - iy, i = (iy - ry) * rw + ix - rx;
+      const p = src[i], q = src[i + 1], r = src[i + rw], s = src[i + rw + 1];
+      const wp = (1 - fx) * (1 - fy), wq = fx * (1 - fy), wr = (1 - fx) * fy, ws = fx * fy;
+      out[o] = 0xff000000
+        | ((p >> 16 & 255) * wp + (q >> 16 & 255) * wq + (r >> 16 & 255) * wr + (s >> 16 & 255) * ws + half) << 16
+        | ((p >> 8 & 255) * wp + (q >> 8 & 255) * wq + (r >> 8 & 255) * wr + (s >> 8 & 255) * ws + half) << 8
+        | ((p & 255) * wp + (q & 255) * wq + (r & 255) * wr + (s & 255) * ws + half);
     }
   }
-  return out;
+}
+// crop -> photo, for a crop of this size
+const cropToPhoto = (quad, outW, outH) =>
+  invert3(homography(windQuad(quad), [[0, 0], [0, outH - 1], [outW - 1, outH - 1], [outW - 1, 0]]));
+
+/* Colour-correct packed pixels in place. */
+function toneInto(px, lut) {
+  const [lr, lg, lb] = [0, 8, 16].map((at, c) => Int32Array.from(lut[c], v => v << at));
+  for (let i = 0; i < px.length; i++) {
+    const v = px[i];
+    px[i] = v & 0xff000000 | lb[v >> 16 & 255] | lg[v >> 8 & 255] | lr[v & 255];
+  }
+}
+
+/* --------------------------------------------------------------- helpers */
+/* Background threads. The work done on every pixel splits into bands, and the
+   face detector's into quarter turns. A helper runs this same script, so any
+   function in it can be called from a job, but it has no page: nothing here may
+   touch the DOM at load. Big buffers are handed over rather than copied. */
+function makeJobs() {
+  let f = null, strip = null, session = null;
+  return {
+    hold(frame) {
+      const n = frame.w * frame.h;
+      f = { ...frame, lum: new Float32Array(n), sd: new Float32Array(n), cand: new Int32Array(n) };
+    },
+    blur({ r, stride }) {
+      f.blur = blurRGBA(f.data, f.w, f.h, r);
+      const from = f.y0 * f.w;
+      return lumSample(f.blur, from + (stride - (f.top * f.w + from) % stride) % stride, f.y1 * f.w, stride);
+    },
+    paper: ({ hi }) => ({ mask: paperMask(f.blur, f.w, f.y0, f.y1, hi).mask,
+                          blur: f.blur.slice(f.y0 * f.w * 4, f.y1 * f.w * 4) }),
+    prints({ paper }) { f.paper = paper; },
+    levels(args) { const out = readLevels(f, args); f.nc = out.nc; return out; },
+    whites: args => readWhites(f, args),
+
+    warp({ outW, y0, y1, H, src, slack }) {
+      strip = new Uint32Array(outW * (y1 - y0));
+      warpInto(strip, outW, [0, y0, outW, y1], H, src, y0, slack);
+    },
+    tone({ lut }) { toneInto(strip, lut); const out = strip; strip = null; return out; },
+
+    async loadFaces({ base, model }) {
+      importScripts(base + "ort.min.js");
+      ort.env.wasm.wasmPaths = base;
+      ort.env.wasm.numThreads = 1;    // threads need COOP/COEP; Pages can't set them
+      ort.env.logLevel = "error";
+      session = await ort.InferenceSession.create(model, { executionProviders: ["wasm"] });
+    },
+    async faces({ px, turn }) {
+      const N = FACE_SIZE, n = N * N, tensor = new Float32Array(3 * n);
+      for (let y = 0, i = 0; y < N; y++) for (let x = 0; x < N; x++, i++) {
+        // where this pixel of the turned frame (np.rot90, so CCW) comes from
+        const v = px[turn === 0 ? i : turn === 1 ? x * N + N - 1 - y : turn === 2 ? n - 1 - i : (N - 1 - x) * N + y];
+        // NCHW, BGR, 0-255: what cv2.dnn.blobFromImage feeds it, no swapRB, no mean
+        tensor[i] = v >> 16 & 255; tensor[n + i] = v >> 8 & 255; tensor[2 * n + i] = v & 255;
+      }
+      const out = await session.run({ input: new ort.Tensor("float32", tensor, [1, 3, N, N]) });
+      return yunetFaces(out).reduce((a, f) => a + f.score, 0);
+    },
+  };
+}
+
+function helperMain() {
+  const jobs = makeJobs();
+  self.onmessage = async ({ data: { id, job, args } }) => {
+    try {
+      const out = await jobs[job](args);
+      self.postMessage({ id, out }, out && out.buffer ? [out.buffer] : []);
+    } catch (err) { self.postMessage({ id, err: String(err) }); }
+  };
+}
+
+/* `n` helpers, each a function (job, args, buffers to hand over) => promise. */
+function hire(n) {
+  const url = URL.createObjectURL(new Blob(
+    [document.getElementById("maths").textContent, "\nhelperMain();"], { type: "text/javascript" }));
+  return Array.from({ length: n }, () => {
+    const worker = new Worker(url), waiting = new Map();
+    let next = 0, broken = null;
+    worker.onmessage = ({ data: { id, out, err } }) => {
+      const { ok, fail } = waiting.get(id);
+      waiting.delete(id);
+      if (err) fail(new Error(err)); else ok(out);
+    };
+    worker.onerror = e => {
+      broken = new Error(e.message || "a background thread failed to start");
+      for (const { fail } of waiting.values()) fail(broken);
+      waiting.clear();
+    };
+    return (job, args, transfer = []) => new Promise((ok, fail) => {
+      if (broken) { fail(broken); return; }
+      waiting.set(++next, { ok, fail });
+      worker.postMessage({ id: next, job, args }, transfer);
+    });
+  });
+}
+
+let helpers = null;
+function startHelpers() {
+  if (helpers) return helpers;
+  try {
+    helpers = hire(Math.max(2, Math.min(4, (navigator.hardwareConcurrency || 4) - 1)));
+  } catch (err) {
+    // no threads to be had: a team of one, which is this page
+    console.warn("no background threads:", err);
+    const jobs = makeJobs();
+    helpers = [async (job, args) => jobs[job](args)];
+  }
+  return helpers;
+}
+
+/* The piece of the photo that a rectangle of a crop samples, and no more. */
+function photoUnder(photo, H, [x0, y0, x1, y1]) {
+  const xs = [], ys = [], { width: sw, height: sh } = photo;
+  for (const [x, y] of [[x0, y0], [x1 - 1, y0], [x0, y1 - 1], [x1 - 1, y1 - 1]]) {
+    const d = H[6] * x + H[7] * y + H[8];
+    xs.push((H[0] * x + H[1] * y + H[2]) / d); ys.push((H[3] * x + H[4] * y + H[5]) / d);
+  }
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const rx = clamp(Math.floor(Math.min(...xs)) - 1, 0, sw - 1), ry = clamp(Math.floor(Math.min(...ys)) - 1, 0, sh - 1);
+  const rw = clamp(Math.ceil(Math.max(...xs)) + 3, rx + 1, sw) - rx, rh = clamp(Math.ceil(Math.max(...ys)) + 3, ry + 1, sh) - ry;
+  const g = readable(rw, rh).getContext("2d");
+  g.drawImage(photo, -rx, -ry);
+  return { px: new Uint32Array(g.getImageData(0, 0, rw, rh).data.buffer), rx, ry, rw, sw, sh };
+}
+
+/* Rectify an outW x outH crop of the photo, a band per helper. Returns a function
+   that takes the colour curve and gives the finished canvas: the curve applies to
+   whole bytes, so it can come after the geometry, and the levels are solved here
+   while the helpers draw. */
+function startWarp(photo, H, outW, outH, slack = 0) {
+  const team = startHelpers();
+  const bands = team.map((call, k) => {
+    const y0 = Math.round(outH * k / team.length), y1 = Math.round(outH * (k + 1) / team.length);
+    const src = photoUnder(photo, H, [0, y0, outW, y1]);
+    const drawn = call("warp", { outW, y0, y1, H, src, slack }, [src.px.buffer]);
+    drawn.catch(() => {});                   // reported by whoever awaits it below
+    return { call, y0, drawn };
+  });
+  return async lut => {
+    const out = readable(outW, outH), ctx = out.getContext("2d");
+    await Promise.all(bands.map(async ({ call, y0, drawn }) => {
+      await drawn;
+      const px = await call("tone", { lut });
+      ctx.putImageData(new ImageData(new Uint8ClampedArray(px.buffer), outW), 0, y0);
+    }));
+    return out;
+  };
 }
 
 /* Pull each edge inward past any desk that crept into the crop. Works on a
-   provisional rectified crop, where "is this line desk?" is a 1-D question. */
+   provisional rectified crop, where "is this line desk?" is a 1-D question.
+   Only the outer strips are ever looked at, so `img` need only be filled there,
+   and the blur is taken pixel by pixel as the scan asks for it. */
+const TRIM_DEPTH = 0.035;
 function trimInsets(img, w, h, deskHue, nv, deskL) {
-  const { L, A, B } = toLab(blurRGBA(img.data, w, h, 2), w, h);
+  const d = img.data, mean = new Uint8ClampedArray(3);
   const isDesk = i => {
-    const proj = (A[i] - 128) * deskHue[0] + (B[i] - 128) * deskHue[1];
-    return proj > 0.55 * nv && L[i] < 1.25 * deskL;
+    const x = i % w, y = (i / w) | 0;
+    const x0 = Math.max(0, x - 2), x1 = Math.min(w, x + 3), y0 = Math.max(0, y - 2), y1 = Math.min(h, y + 3);
+    let r = 0, g = 0, b = 0;
+    for (let v = y0; v < y1; v++) for (let u = x0, p = (v * w + x0) * 4; u < x1; u++, p += 4) {
+      r += d[p]; g += d[p + 1]; b += d[p + 2];
+    }
+    const n = (x1 - x0) * (y1 - y0);
+    mean[0] = r / n; mean[1] = g / n; mean[2] = b / n;
+    const [L, A, B] = toLab(mean[0], mean[1], mean[2]);
+    const proj = (A - 128) * deskHue[0] + (B - 128) * deskHue[1];
+    return proj > 0.55 * nv && L < 1.25 * deskL;
   };
   // Contiguous from the edge, not the deepest hit anywhere in the window: real
   // desk is attached to the edge it came in from, while a patch of desk-coloured
@@ -1215,7 +1506,7 @@ function trimInsets(img, w, h, deskHue, nv, deskL) {
   // a shadow fade in and out. Port of checleaner.py's trim_desk scan.
   const scan = (axis, fromStart) => {
     const span = axis === "y" ? h : w;
-    const cap = Math.round(0.035 * span);
+    const cap = Math.round(TRIM_DEPTH * span);
     let last = -1, clean = 0;
     for (let k = 0; k < cap; k++) {
       const idx = fromStart ? k : span - 1 - k;
@@ -1270,65 +1561,75 @@ function residualDesk(img, w, h, skip = 4) {
    against a pale wall, and turned 022950306 upside down. Port of orient(). */
 function orientation(img, w, h) {
   const x0 = Math.floor(0.2 * w), x1 = Math.floor(0.8 * w), bw = x1 - x0 + 2;
-  // grey, over the middle of the print plus the column either side Scharr needs
-  const g = new Float32Array(bw * h), t = new Float32Array(bw * h);
-  for (let y = 0; y < h; y++) for (let x = 0; x < bw; x++) {
-    const p = (y * w + x + x0 - 1) * 4;
-    g[y * bw + x] = 0.299 * img.data[p] + 0.587 * img.data[p + 1] + 0.114 * img.data[p + 2];
-  }
-  // the 5x5 Gaussian, [1 4 6 4 1] / 16 each way
-  const K = [1, 4, 6, 4, 1], at = (v, hi) => v < 0 ? 0 : v > hi ? hi : v;
-  for (let y = 0; y < h; y++) for (let x = 0; x < bw; x++) {
-    let s = 0;
-    for (let k = -2; k <= 2; k++) s += K[k + 2] * g[y * bw + at(x + k, bw - 1)];
-    t[y * bw + x] = s / 16;
-  }
-  for (let y = 0; y < h; y++) for (let x = 0; x < bw; x++) {
-    let s = 0;
-    for (let k = -2; k <= 2; k++) s += K[k + 2] * t[at(y + k, h - 1) * bw + x];
-    g[y * bw + x] = s / 16;
-  }
-  const prof = new Float64Array(h), line = new Float32Array(bw - 2);
-  for (let y = 1; y < h - 1; y++) {
+  // Blurred grey over the middle of the print, plus the column either side Scharr
+  // needs. Only the strongest row of each half matters, so score() drops a row as
+  // soon as a fifth of it is no better than the best so far, which for most is
+  // within a few hundred pixels -- and the blur is worked out only as far along
+  // each row as somebody looked.
+  const d = img.data, t = new Float32Array(bw * h), g = new Float32Array(bw * h);
+  const tDone = new Int32Array(h), gDone = new Int32Array(h), CHUNK = 128;
+  const rowOf = y => y < 0 ? 0 : y > h - 1 ? h - 1 : y;
+  const grey = new Float32Array(bw + 4);
+  // the 5x5 Gaussian, [1 4 6 4 1] / 16 each way: along the row, then down
+  const along = (y, to) => {
+    const from = tDone[y], o = y * bw;
+    if (from >= to) return;
+    for (let x = from - 2; x < to + 2; x++) {
+      const p = (y * w + (x < 0 ? 0 : x > bw - 1 ? bw - 1 : x) + x0 - 1) * 4;
+      grey[x + 2] = 0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2];
+    }
+    for (let x = from; x < to; x++)
+      t[o + x] = (grey[x] + 4 * grey[x + 1] + 6 * grey[x + 2] + 4 * grey[x + 3] + grey[x + 4]) / 16;
+    tDone[y] = to;
+  };
+  const blurred = (y, to) => {
+    const from = gDone[y];
+    if (from >= to) return;
+    for (let k = -2; k <= 2; k++) along(rowOf(y + k), to);
+    const a = rowOf(y - 2) * bw, b = rowOf(y - 1) * bw, c = y * bw, e = rowOf(y + 1) * bw, f = rowOf(y + 2) * bw;
+    for (let x = from; x < to; x++)
+      g[c + x] = (t[a + x] + 4 * t[b + x] + 6 * t[c + x] + 4 * t[e + x] + t[f + x]) / 16;
+    gDone[y] = to;
+  };
+  const line = new Float32Array(bw - 2), k20 = Math.floor(0.2 * (line.length - 1));
+  const score = (y, best) => {
     const a = (y - 1) * bw, b = (y + 1) * bw;
-    for (let x = 1; x < bw - 1; x++)
-      line[x - 1] = Math.abs(3 * (g[b + x - 1] - g[a + x - 1]) + 10 * (g[b + x] - g[a + x])
-                           + 3 * (g[b + x + 1] - g[a + x + 1]));
-    prof[y] = line.sort()[Math.floor(0.2 * (line.length - 1))];
-  }
-  const m = Math.round(0.03 * h);
-  for (let y = 0; y < m; y++) { prof[y] = 0; prof[h - 1 - y] = 0; }
+    let low = 0;
+    for (let from = 1; from < bw - 1; from += CHUNK) {
+      const to = Math.min(from + CHUNK, bw - 1);
+      blurred(y - 1, to + 1); blurred(y + 1, to + 1);
+      for (let x = from; x < to; x++) {
+        const v = line[x - 1] = Math.abs(3 * (g[b + x - 1] - g[a + x - 1]) + 10 * (g[b + x] - g[a + x])
+                                       + 3 * (g[b + x + 1] - g[a + x + 1]));
+        if (v <= best) low++;
+      }
+      if (low > k20) return best;
+    }
+    return kth(line, k20);
+  };
+  const m = Math.max(1, Math.round(0.03 * h));
+  const at = (y, best) => y < m || y > h - 1 - m ? 0 : score(y, best);
   let top = 0, bot = 0, tv = -1, bv = -1;
-  for (let y = 0; y < 0.45 * h; y++) if (prof[y] > tv) { tv = prof[y]; top = y; }
-  for (let y = Math.round(0.55 * h); y < h; y++) if (prof[y] > bv) { bv = prof[y]; bot = y; }
+  for (let y = 0; y < 0.45 * h; y++) { const v = at(y, tv); if (v > tv) { tv = v; top = y; } }
+  for (let y = Math.round(0.55 * h); y < h; y++) { const v = at(y, bv); if (v > bv) { bv = v; bot = y; } }
   const topGap = top, botGap = h - 1 - bot;
   const lo = Math.min(topGap, botGap), hi = Math.max(topGap, botGap);
   return { flip: botGap < topGap, ratio: hi / Math.max(lo, 1) };
 }
 
+// in place: every pixel swaps with its opposite
 function rotate180(img) {
-  const { width: w, height: h, data: d } = img;
-  const out = new ImageData(w, h);
-  for (let i = 0, n = w * h; i < n; i++) {
-    const j = n - 1 - i;
-    out.data[j * 4]     = d[i * 4];
-    out.data[j * 4 + 1] = d[i * 4 + 1];
-    out.data[j * 4 + 2] = d[i * 4 + 2];
-    out.data[j * 4 + 3] = 255;
-  }
-  return out;
+  new Uint32Array(img.data.buffer).reverse();
+  return img;
 }
 
 /* Quarter turn. cw = clockwise. Dimensions swap, so this returns fresh ImageData. */
 function rotate90(img, cw) {
-  const { width: w, height: h, data: d } = img;
+  const { width: w, height: h } = img;
   const out = new ImageData(h, w);                         // dims swap
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    const nx = cw ? h - 1 - y : y;
-    const ny = cw ? x : w - 1 - x;
-    const s = (y * w + x) * 4, t = (ny * h + nx) * 4;
-    out.data[t] = d[s]; out.data[t + 1] = d[s + 1]; out.data[t + 2] = d[s + 2]; out.data[t + 3] = 255;
-  }
+  const s = new Uint32Array(img.data.buffer), t = new Uint32Array(out.data.buffer);
+  for (let y = 0, i = 0; y < h; y++) for (let x = 0; x < w; x++, i++)
+    t[cw ? x * h + h - 1 - y : (w - 1 - x) * h + y] = s[i];
   return out;
 }
 
@@ -1344,13 +1645,13 @@ function rotate90(img, cw) {
    decisively better. Missing a rotation costs one look; inventing one corrupts
    a photo that was already right.
 
-   Two differences from checleaner.py, both forced:
+   Two differences from checleaner.py:
 
-   - It reads the *corrected* frame, not the raw one. checleaner.py deliberately
-     scores the uncorrected pixels (balancing to 238.8 first costs detections),
-     but by the time the app knows a frame is multi-print it has already built
-     the corrected canvas, and re-deriving the raw one would mean a second full
-     decode on a phone. Measured over 81 frames the decisions still match.
+   - It reads the *corrected* frame, not the raw one. Reading the raw one would let
+     it run while the levels are solved, and was tried: 153435918 and 165923174,
+     which this turns upright, were left on their sides. See docs/HISTORY.md,
+     2026-12-26.
+
    - The frame is squashed into a fixed 640x640. cv2.FaceDetectorYN reshapes the
      network per frame; the ONNX on disk has a hard-coded [1,3,640,640] input
      and onnxruntime-web cannot resize it. Measured: 80 of 81 frames decide the
@@ -1362,24 +1663,18 @@ function rotate90(img, cw) {
    is the safe direction to miss in. */
 let facePromise = null;
 
-function faceSession() {
+// One thread per quarter turn, so the four are scored side by side.
+function faceDetectors() {
   if (facePromise) return facePromise;
   facePromise = (async () => {
     // file:// is an opaque origin: it can neither fetch the runtime nor the
     // model. Rather than throw a confusing CORS error, decline up front -- the
-    // caller treats a null session exactly as checleaner.py treats a missing
-    // model, by leaving the frame alone.
+    // caller treats null exactly as checleaner.py treats a missing model, by
+    // leaving the frame alone.
     if (location.protocol !== "http:" && location.protocol !== "https:") return null;
-    await new Promise((ok, fail) => {
-      const el = document.createElement("script");
-      el.src = ORT_BASE + "ort.min.js";
-      el.onload = ok; el.onerror = () => fail(new Error("onnxruntime-web failed to load"));
-      document.head.appendChild(el);
-    });
-    ort.env.wasm.wasmPaths = ORT_BASE;
-    ort.env.wasm.numThreads = 1;    // threads need COOP/COEP; Pages can't set them
-    ort.env.logLevel = "error";
-    return await ort.InferenceSession.create(FACE_MODEL, { executionProviders: ["wasm"] });
+    const team = hire(4), model = new URL(FACE_MODEL, location.href).href;
+    await Promise.all(team.map(call => call("loadFaces", { base: ORT_BASE, model })));
+    return team;
   })().catch(err => { console.warn("face detector unavailable:", err); return null; });
   return facePromise;
 }
@@ -1421,40 +1716,19 @@ function yunetFaces(outputs) {
 }
 
 /* Quarter turns (CCW, 0-3) that stand this frame upright, or 0 for "leave it". */
-async function contentRotation(canvas) {
-  let session;
-  try { session = await faceSession(); } catch (_) { return 0; }
-  if (!session) return 0;
-  const scale = Math.min(1, TURN_DOWNSCALE / Math.max(canvas.width, canvas.height));
-  const sw = Math.max(1, Math.round(canvas.width * scale));
-  const sh = Math.max(1, Math.round(canvas.height * scale));
-  const square = document.createElement("canvas");
-  square.width = square.height = FACE_SIZE;
-  const g = square.getContext("2d", { willReadFrequently: true });
+async function contentRotation(photo, lut) {
+  if (location.protocol !== "http:" && location.protocol !== "https:") return 0;
+  const square = readable(FACE_SIZE, FACE_SIZE), g = square.getContext("2d");
   g.imageSmoothingQuality = "high";
-  const n = FACE_SIZE * FACE_SIZE, tensor = new Float32Array(3 * n);
-  const scores = [];
-  for (let k = 0; k < 4; k++) {
-    g.setTransform(1, 0, 0, 1, 0, 0);
-    g.clearRect(0, 0, FACE_SIZE, FACE_SIZE);
-    g.translate(FACE_SIZE / 2, FACE_SIZE / 2);
-    g.rotate(-k * Math.PI / 2);          // np.rot90 turns CCW; canvas turns CW
-    g.drawImage(canvas, 0, 0, canvas.width, canvas.height,
-                -FACE_SIZE / 2, -FACE_SIZE / 2, FACE_SIZE, FACE_SIZE);
-    const px = g.getImageData(0, 0, FACE_SIZE, FACE_SIZE).data;
-    // NCHW, BGR, 0-255: what cv2.dnn.blobFromImage feeds it, no swapRB, no mean
-    for (let i = 0; i < n; i++) {
-      tensor[i]         = px[i * 4 + 2];
-      tensor[n + i]     = px[i * 4 + 1];
-      tensor[2 * n + i] = px[i * 4];
-    }
-    let out;
-    try {
-      out = await session.run({ input: new ort.Tensor("float32", tensor.slice(), [1, 3, FACE_SIZE, FACE_SIZE]) });
-    } catch (err) { console.warn("face detection failed:", err); return 0; }
-    scores.push(yunetFaces(out).reduce((a, f) => a + f.score, 0));
-    await nextFrame();                   // four inferences; keep the page alive
-  }
+  g.drawImage(photo, 0, 0, FACE_SIZE, FACE_SIZE);
+  const px = new Uint32Array(g.getImageData(0, 0, FACE_SIZE, FACE_SIZE).data.buffer);
+  toneInto(px, lut);
+  const team = await faceDetectors();
+  if (!team) return 0;
+  let scores;
+  try {
+    scores = await Promise.all([0, 1, 2, 3].map(turn => team[turn]("faces", { px, turn })));
+  } catch (err) { console.warn("face detection failed:", err); return 0; }
   let best = 0;
   for (let k = 1; k < 4; k++) if (scores[k] > scores[best]) best = k;
   return (best !== 0 && scores[best] >= TURN_MIN_SCORE
@@ -1522,44 +1796,32 @@ function dominantTilt(dets) {
    no longer fits, while the box alone cannot recover a border the segmentation
    clipped. Only components reaching into the blob's own footprint are kept, and
    the answer is trusted only when its span tracks the blob's. */
-function paperBbox(rc, bbox) {
+async function paperBbox(small, s, w, h, [a, b, tx, ty], lut, bbox) {
   const [x0, y0, x1, y1] = bbox, bw = x1 - x0, bh = y1 - y0;
   const hx = PAPER_HALO * bw, hy = PAPER_HALO * bh;
   const ix0 = Math.max(0, Math.floor(x0 - hx)), iy0 = Math.max(0, Math.floor(y0 - hy));
-  const ix1 = Math.min(rc.width, Math.ceil(x1 + hx)), iy1 = Math.min(rc.height, Math.ceil(y1 + hy));
+  const ix1 = Math.min(w, Math.ceil(x1 + hx)), iy1 = Math.min(h, Math.ceil(y1 + hy));
   if (ix1 - ix0 < 8 || iy1 - iy0 < 8) return null;
 
+  // a quarter of full size, which the analysis copy already is, near enough
   const scale = 0.25;
   const sw = Math.max(1, Math.round((ix1 - ix0) * scale)), sh = Math.max(1, Math.round((iy1 - iy0) * scale));
-  const small = document.createElement("canvas");
-  small.width = sw; small.height = sh;
-  const sctx = small.getContext("2d", { willReadFrequently: true });
+  const kx = sw / (ix1 - ix0), ky = sh / (iy1 - iy0), sctx = readable(sw, sh).getContext("2d");
   sctx.imageSmoothingQuality = "high";
-  sctx.drawImage(rc, ix0, iy0, ix1 - ix0, iy1 - iy0, 0, 0, sw, sh);
-  const { L, A, B } = toLab(blurRGBA(sctx.getImageData(0, 0, sw, sh).data, sw, sh, 2), sw, sh);
-
-  const n = sw * sh;
-  const sample = [];
-  for (let i = 0; i < n; i += 5) sample.push(L[i]);
-  sample.sort((p, q) => p - q);
-  const hi = sample[Math.floor(0.99 * (sample.length - 1))];
-  const mask = new Uint8Array(n);
-  for (let i = 0; i < n; i++)
-    mask[i] = (L[i] > 0.62 * hi && Math.hypot(A[i] - 128, B[i] - 128) < 16) ? 1 : 0;
-  const pm = open(mask, sw, sh, 2);
+  sctx.setTransform(kx * a / s, -ky * b / s, kx * b / s, ky * a / s, kx * (tx - ix0), ky * (ty - iy0));
+  sctx.drawImage(small, 0, 0);
+  const level = sctx.getImageData(0, 0, sw, sh).data;
+  toneInto(new Uint32Array(level.buffer), lut);
+  const { ask } = await holdFrame(level, sw, sh);
+  const hi = whiteOf(joined(Float32Array, await ask("blur", () => ({ r: 2, stride: 5 }))));
+  const mask = joined(Int32Array, (await ask("paper", () => ({ hi }))).map(b => b.mask));
+  const pm = openBits(mask, sw, sh, 2);
 
   // keep only paper reaching into the blob's own footprint
   const bx0 = (x0 - ix0) * scale, by0 = (y0 - iy0) * scale;
   const bx1 = (x1 - ix0) * scale, by1 = (y1 - iy0) * scale;
-  const seen = new Uint8Array(n), stack = new Int32Array(n);
   let kx0 = Infinity, ky0 = Infinity, kx1 = -Infinity, ky1 = -Infinity, kept = 0;
-  for (let s = 0; s < n; s++) {
-    if (!pm[s] || seen[s]) continue;
-    let cx0 = sw, cy0 = sh, cx1 = -1, cy1 = -1;
-    const cnt = flood(pm, sw, sh, s, seen, stack, (i, x, y) => {
-      if (x < cx0) cx0 = x; if (x > cx1) cx1 = x;
-      if (y < cy0) cy0 = y; if (y > cy1) cy1 = y;
-    });
+  for (const { count: cnt, bbox: [cx0, cy0, cx1, cy1] } of components(pm, sw, sh)) {
     if (cnt < 50) continue;
     if (cx1 < bx0 || cx0 > bx1 || cy1 < by0 || cy0 > by1) continue;   // not on the pile
     kept += cnt;
@@ -1577,20 +1839,15 @@ function paperBbox(rc, bbox) {
   return [(px0 + px1) / 2, (py0 + py1) / 2, pw / 2, ph / 2];
 }
 
-/* Returns { img, tilt, n, crop } or null (leave the frame whole) when even the
-   fallback crop would reach past the real photo into the blank corners the
-   rotation opens up. `srcCanvas` holds the already colour-corrected
-   full-resolution frame.
+/* Returns { H, width, height, tilt, n, crop }, or null (leave the frame whole)
+   when even the fallback crop would reach past the real photo into the blank
+   corners the rotation opens up. `small` is the analysis copy, `s` its scale, and `lut` the
+   colour curve; `w` x `h` is the full-size photo, which `H` maps the crop back to.
 
-   Note: unlike checleaner.py, there is no face-derived turn to fold in here --
-   this app has no auto content rotation (see the rotate buttons instead), so
-   the crop shape is chosen for the frame as levelled, before any manual
-   rotation the user applies afterwards. Tapping a rotate button on a 16:9
-   result will look like the excluded 9:16 shape, but that is the user's own
-   choice made with the image in front of them, not a misclassification. */
-function alignMulti(srcCanvas, dets, turn = 0) {
+   Nothing is drawn here: the full-size photo is only ever sampled once, for the
+   pixels of the crop that gets chosen. */
+async function alignMulti(small, s, w, h, lut, dets, turn = 0) {
   if (!dets.length) return null;
-  const w = srcCanvas.width, h = srcCanvas.height;
   // The content turn is folded into this same warp rather than applied after,
   // so the CROP_ASPECTS shape is chosen for the frame's *final* orientation --
   // cropping first and turning after would silently convert a chosen 16:9 into
@@ -1606,14 +1863,6 @@ function alignMulti(srcCanvas, dets, turn = 0) {
   tx += nw / 2 - cx; ty += nh / 2 - cy;
   const map = (x, y) => [a * x + b * y + tx, -b * x + a * y + ty];
 
-  // rotate the whole frame into an expanded canvas (canvas matrix is [a c e; b d f])
-  const rc = document.createElement("canvas");
-  rc.width = nw; rc.height = nh;
-  const rctx = rc.getContext("2d", { willReadFrequently: true });
-  rctx.setTransform(a, -b, b, a, tx, ty);
-  rctx.drawImage(srcCanvas, 0, 0);
-  rctx.setTransform(1, 0, 0, 1, 0, 0);
-
   // Outline, not rectangle corners: a blob's minAreaRect is rotated, so once the
   // frame is turned its corners bound far more than the prints do.
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
@@ -1626,7 +1875,7 @@ function alignMulti(srcCanvas, dets, turn = 0) {
   // Crop to the actual paper, not the raw blob: the blob can overshoot the prints
   // where the segmentation close bridged a print to desk glare, which both slides
   // the crop off centre and swells it across desk. Centre *and* size come from it.
-  const pb = paperBbox(rc, [x0, y0, x1, y1]);
+  const pb = await paperBbox(small, s, nw, nh, [a, b, tx, ty], lut, [x0, y0, x1, y1]);
   if (pb) [mcx, mcy, bw2, bh2] = pb;
 
   // rotated -> original. The rotation is [[a, b], [-b, a]], so its inverse is
@@ -1733,7 +1982,10 @@ function alignMulti(srcCanvas, dets, turn = 0) {
   const xi = Math.max(0, Math.round(cx0)), yi = Math.max(0, Math.round(cy0));
   const xe = Math.min(nw, Math.round(cx1)), ye = Math.min(nh, Math.round(cy1));
   if (xe - xi < 2 || ye - yi < 2) return null;
-  return { img: rctx.getImageData(xi, yi, xe - xi, ye - yi), tilt, turn,
+  // a pixel's colour sits at its centre, half a pixel in, on both sides
+  const [ox, oy] = invMap(xi + 0.5, yi + 0.5);
+  const H = [a, -b, ox - 0.5, b, a, oy - 0.5, 0, 0, 1];
+  return { H, width: xe - xi, height: ye - yi, tilt, turn,
            n: dets.length, crop: cropLabel };
 }
 
@@ -1841,6 +2093,11 @@ async function withExif(blob, seg, outW, outH) {
   }
 }
 
+</script>
+
+<script>
+"use strict";
+
 /* ============================================================ orchestration */
 
 const $ = id => document.getElementById(id);
@@ -1859,64 +2116,56 @@ let lastDetection = null;      // read by tools/webdetect.py; see runFile()
 const setStatus = t => { statusEl.textContent = t; };
 const nextFrame = () => new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));
 
-function drawTo(canvas, img, maxW = 720) {
-  const scale = Math.min(1, maxW / img.width);
-  canvas.width = Math.round(img.width * scale);
-  canvas.height = Math.round(img.height * scale);
-  const tmp = document.createElement("canvas");
-  tmp.width = img.width; tmp.height = img.height;
-  tmp.getContext("2d").putImageData(img, 0, 0);
-  canvas.getContext("2d").drawImage(tmp, 0, 0, canvas.width, canvas.height);
+/* Let the page repaint, but only when it has been busy long enough to look
+   stuck. Waiting for a frame before every step cost more than most of the steps. */
+let lastBreath = 0;
+async function breathe() {
+  if (performance.now() - lastBreath < 150) return;
+  await nextFrame();
+  lastBreath = performance.now();
+}
+
+// a canvas whose pixels stay on the CPU, where all of this reads them back
+function readable(w, h) {
+  const c = document.createElement("canvas");
+  c.width = w; c.height = h;
+  c.getContext("2d", { willReadFrequently: true });
+  return c;
+}
+
+function drawTo(canvas, src, maxW = 720) {
+  const scale = Math.min(1, maxW / src.width);
+  canvas.width = Math.round(src.width * scale);
+  canvas.height = Math.round(src.height * scale);
+  canvas.getContext("2d").drawImage(src, 0, 0, canvas.width, canvas.height);
 }
 
 async function process(file) {
   sourceFile = file;
   resultName = (file.name || "cheki").replace(/\.[^.]+$/, "") + "_clean.jpg";
   setStatus("reading photo…");
-  await nextFrame();
+  lastBreath = performance.now();
 
-  ({ seg: sourceExif, note: sourceExifNote, retry: sourceExifRetry } = await readExif(file));
-
-  const bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
-  const full = document.createElement("canvas");
-  full.width = bitmap.width; full.height = bitmap.height;
-  const fctx = full.getContext("2d", { willReadFrequently: true });
-  fctx.drawImage(bitmap, 0, 0);
-  bitmap.close?.();
-
+  // both read the file, and neither needs the other
+  const [exif, photo] = await Promise.all([
+    readExif(file), createImageBitmap(file, { imageOrientation: "from-image" })]);
+  ({ seg: sourceExif, note: sourceExifNote, retry: sourceExifRetry } = exif);
   // downscaled copy for all measurement and detection
-  const s = ANALYSIS / Math.max(full.width, full.height);
-  const aw = Math.max(1, Math.round(full.width * s)), ah = Math.max(1, Math.round(full.height * s));
-  const small = document.createElement("canvas");
-  small.width = aw; small.height = ah;
-  const sctx = small.getContext("2d", { willReadFrequently: true });
+  const s = ANALYSIS / Math.max(photo.width, photo.height);
+  const aw = Math.max(1, Math.round(photo.width * s)), ah = Math.max(1, Math.round(photo.height * s));
+  const small = readable(aw, ah), sctx = small.getContext("2d");
   sctx.imageSmoothingQuality = "high";  // closer to cv2's INTER_AREA than the browser default
-  sctx.drawImage(full, 0, 0, aw, ah);
+  sctx.drawImage(photo, 0, 0, aw, ah);
   const sdata = sctx.getImageData(0, 0, aw, ah);
-  drawTo($("before"), sdata);
+  drawTo($("before"), small);
 
   // Detection runs first, before the colour pass, so measure() can take its
   // white anchor from the paper rather than from whatever the prints happen to
   // be lying on. Both work on this same uncorrected analysis frame, so the
   // order between them is free.
   setStatus("finding the print…");
-  await nextFrame();
-  const det = detectPrint(sdata.data, aw, ah);
-
-  setStatus("measuring white and black…");
-  await nextFrame();
-  const m0 = measure(sdata.data, aw, ah, det.paper);
-  // Not "couldn't find a white border": that is what this used to say, and it sent
-  // everyone looking at detection, which can't cause it -- see docs/HISTORY.md
-  // 2026-10-01. measure() is null only when a reference itself is empty.
-  if (!m0) { setStatus("couldn't measure white and black levels — the highlights may be blown out."); return null; }
-  const { gain, off } = solveLevels(sdata.data, aw, ah, m0, det.paper);
-  const lut = buildLUT(gain, off);
-
-  const flags = [];
-  if (m0.clipped > 0.15) flags.push(`white reference ${(m0.clipped * 100).toFixed(0)}% clipped — correction is a guess`);
-  const gmax = Math.max(...gain), gmin = Math.min(...gain);
-  if (gmax > 2.2 || gmin < 1 / 2.2) flags.push(`strong correction (gain ${gain.map(v => v.toFixed(2)).join(", ")})`);
+  await breathe();
+  const frame = await holdFrame(sdata.data, aw, ah), det = await detectPrint(frame);
 
   let fit = det;
   let isSingle = !!det.quad && det.blobs === 1 && singleGate(det);
@@ -1961,27 +2210,38 @@ async function process(file) {
 
   info.nearMiss = !isSingle && nearMiss;
 
+  // The geometry of a single card doesn't depend on the levels, so the helpers
+  // start drawing it before those are solved.
+  let finish = null;
   if (isSingle) {
     setStatus("straightening and cropping…");
-    await nextFrame();
+    await breathe();
     // desk hue from the analysis frame's border ring, for the trim test
-    const { L, A, B } = toLab(blurRGBA(sdata.data, aw, ah, 3), aw, ah);
     const mm = Math.round(0.03 * Math.max(aw, ah));
     const rl = [], ra = [], rb = [];
-    for (let y = 0; y < ah; y++) for (let x = 0; x < aw; x++)
-      if (y < mm || y >= ah - mm || x < mm || x >= aw - mm) { const i = y * aw + x; rl.push(L[i]); ra.push(A[i]); rb.push(B[i]); }
+    for (let y = 0; y < ah; y++) for (let x = 0; x < aw; x++) {
+      if (x === mm && y >= mm && y < ah - mm) x = Math.max(mm, aw - mm);    // over the middle
+      if (x >= aw) break;
+      const p = (y * aw + x) * 4;
+      toLab(det.blur[p], det.blur[p + 1], det.blur[p + 2]);
+      rl.push(LAB[0]); ra.push(LAB[1]); rb.push(LAB[2]);
+    }
     const muL = medianOf(rl), muA = medianOf(ra), muB = medianOf(rb);
     const nv = Math.hypot(muA - 128, muB - 128) + 1e-6;
     const hue = [(muA - 128) / nv, (muB - 128) / nv];
 
     const quadFull = fit.quad.map(p => [p[0] / s, p[1] / s]);
     const provW = 640, provH = Math.round(provW * ASPECT);
-    const prov = warpQuad(fctx, full.width, full.height, quadFull, provW, provH, null);
+    const Hf = cropToPhoto(quadFull, provW, provH);
+    const prov = new ImageData(provW, provH), prov32 = new Uint32Array(prov.data.buffer);
+    // as deep as trimInsets() scans, plus the reach of its blur
+    const dx = Math.round(TRIM_DEPTH * provW) + 2, dy = Math.round(TRIM_DEPTH * provH) + 2;
+    for (const strip of [[0, 0, provW, dy], [0, provH - dy, provW, provH],
+                         [0, dy, dx, provH - dy], [provW - dx, dy, provW, provH - dy]])
+      warpInto(prov32, provW, strip, Hf, photoUnder(photo, Hf, strip));
     const ins = trimInsets(prov, provW, provH, hue, nv, muL);
 
     // map the tightened rectangle back through the provisional warp
-    const Hf = invert3(homography(windQuad(quadFull),
-      [[0, 0], [0, provH - 1], [provW - 1, provH - 1], [provW - 1, 0]]));
     const back = (x, y) => {
       const w_ = Hf[6] * x + Hf[7] * y + Hf[8];
       return [(Hf[0] * x + Hf[1] * y + Hf[2]) / w_, (Hf[3] * x + Hf[4] * y + Hf[5]) / w_];
@@ -1989,15 +2249,37 @@ async function process(file) {
     const L0 = ins.left, T0 = ins.top, R0 = provW - 1 - ins.right, B0 = provH - 1 - ins.bottom;
     const tight = [back(L0, T0), back(L0, B0), back(R0, B0), back(R0, T0)];
 
-    setStatus("rendering…");
-    await nextFrame();
-    out = warpQuad(fctx, full.width, full.height, tight, OUT_W, OUT_H, lut);
+    finish = startWarp(photo, cropToPhoto(tight, OUT_W, OUT_H), OUT_W, OUT_H);
+  }
 
-    const or = orientation(out, OUT_W, OUT_H);
-    if (or.flip) out = rotate180(out);
+  setStatus("measuring white and black…");
+  await breathe();
+  frame.paper = det.paper;
+  if (det.paper) await frame.ask("prints", ({ top, end }) => ({ paper: det.paper.slice(top * aw, end * aw) }));
+  const m0 = await measure(frame);
+  // Not "couldn't find a white border": that is what this used to say, and it sent
+  // everyone looking at detection, which can't cause it -- see docs/HISTORY.md
+  // 2026-10-01. measure() is null only when a reference itself is empty.
+  if (!m0) { setStatus("couldn't measure white and black levels — the highlights may be blown out."); return null; }
+  const { gain, off } = await solveLevels(frame, m0);
+  const lut = buildLUT(gain, off);
+
+  const flags = [];
+  if (m0.clipped > 0.15) flags.push(`white reference ${(m0.clipped * 100).toFixed(0)}% clipped — correction is a guess`);
+  const gmax = Math.max(...gain), gmin = Math.min(...gain);
+  if (gmax > 2.2 || gmin < 1 / 2.2) flags.push(`strong correction (gain ${gain.map(v => v.toFixed(2)).join(", ")})`);
+
+  if (isSingle) {
+    setStatus("rendering…");
+    await breathe();
+    out = await finish(lut);
+    const octx = out.getContext("2d"), img = octx.getImageData(0, 0, OUT_W, OUT_H);
+
+    const or = orientation(img, OUT_W, OUT_H);
+    if (or.flip) octx.putImageData(rotate180(img), 0, 0);
     info.ratio = or.ratio;
     if (or.ratio < 1.6) flags.push(`orientation uncertain (border ratio ${or.ratio.toFixed(2)}) — check it`);
-    const left = residualDesk(out, OUT_W, OUT_H);
+    const left = residualDesk(img, OUT_W, OUT_H);
     const worst = Math.max(...Object.values(left));
     if (worst > 15) {
       const edge = Object.keys(left).find(k => left[k] === worst);
@@ -2005,30 +2287,15 @@ async function process(file) {
     }
     info.cropped = true;
   } else {
-    setStatus("more than one print — balancing…");
-    await nextFrame();
-    // colour-correct the whole frame, onto a canvas align() can rotate
-    const cc = document.createElement("canvas");
-    cc.width = full.width; cc.height = full.height;
-    const ccx = cc.getContext("2d", { willReadFrequently: true });
-    const fd = fctx.getImageData(0, 0, full.width, full.height);
-    for (let p = 0; p < fd.data.length; p += 4) {
-      fd.data[p]     = lut[0][fd.data[p]];
-      fd.data[p + 1] = lut[1][fd.data[p + 1]];
-      fd.data[p + 2] = lut[2][fd.data[p + 2]];
-    }
-    ccx.putImageData(fd, 0, 0);
-    out = fd;
     info.cropped = false;
-
     // Decided before alignment and folded into its warp, exactly as
-    // checleaner.py does it. Returns 0 -- leave the frame alone -- whenever the
+    // checleaner.py does it. Gives 0 -- leave the frame alone -- whenever the
     // detector can't be had, which is the whole of the file:// case.
     setStatus("looking for faces…");
-    await nextFrame();
-    const turn = await contentRotation(cc);
+    await breathe();
+    const turn = await contentRotation(photo, lut);
     setStatus("levelling the prints…");
-    await nextFrame();
+    await breathe();
     const detsFull = det.all.map(d => ({
       quad: d.quad.map(p => [p[0] / s, p[1] / s]),
       hull: d.hull.map(p => [p[0] / s, p[1] / s]),
@@ -2038,18 +2305,23 @@ async function process(file) {
       // changes neither. EDGE_MIN_LEN was applied at the analysis scale on
       // purpose, where it matches checleaner.py's.
       edges: d.edges }));
-    const aligned = alignMulti(cc, detsFull, turn);
+    const aligned = await alignMulti(small, s, photo.width, photo.height, lut, detsFull, turn);
     if (aligned) {
-      out = aligned.img;
+      out = await startWarp(photo, aligned.H, aligned.width, aligned.height, 1)(lut);
       info.aligned = true; info.tilt = aligned.tilt; info.n = aligned.n; info.crop = aligned.crop;
       if (turn) info.reorient = turn * 90;
-    } else if (turn) {
-      // align declined, so turn the whole frame instead -- same fallback as
-      // checleaner.py's `if turn: np.rot90(img, turn)`
-      let turned = out;
-      for (let k = 0; k < turn; k++) turned = rotate90(turned, false);
-      out = turned;
-      info.reorient = turn * 90;
+    } else {
+      // Align declined, so the whole frame it is -- turned, if it needs it, as in
+      // checleaner.py's `if turn: np.rot90(img, turn)`.
+      out = readable(photo.width, photo.height);
+      const octx = out.getContext("2d");
+      octx.drawImage(photo, 0, 0);
+      let img = octx.getImageData(0, 0, photo.width, photo.height);
+      toneInto(new Uint32Array(img.data.buffer), lut);
+      for (let k = 0; k < turn; k++) img = rotate90(img, false);
+      out.width = img.width; out.height = img.height;
+      octx.putImageData(img, 0, 0);
+      if (turn) info.reorient = turn * 90;
     }
     // A near-miss is a bad single-card fit or, far more often, several prints
     // overlapped into a card shape. Levelled and cropped it is a good result
@@ -2059,6 +2331,7 @@ async function process(file) {
       flags.push(`left whole, couldn't fit one card (aspect ${det.aspect.toFixed(2)}) — check it`);
   }
 
+  photo.close?.();
   return { out, flags, info, m0, gain };
 }
 
@@ -2098,16 +2371,44 @@ function report(res) {
   $("stage").classList.add("on");
 }
 
+/* Browsers run a function slowly until it has been used a little, and the first
+   photo is usually the only one. So put a made-up card through the slow parts
+   while the person is still choosing. Nothing is kept. */
+async function rehearse() {
+  const w = ANALYSIS, h = 825, img = new ImageData(w, h), px = new Uint32Array(img.data.buffer);
+  for (let y = 0, i = 0; y < h; y++) for (let x = 0; x < w; x++, i++) {
+    const paper = x > 350 && x < 750 && y > 95 && y < 732, picture = x > 385 && x < 715 && y > 150 && y < 600;
+    const [r, g, b] = picture ? [60 + x % 90, 70 + y % 80, 90] : paper ? [226, 225, 222] : [70, 48, 34];
+    const n = (x * 7919 + y * 104729) % 13;                     // some grain
+    px[i] = 0xff000000 | b + n << 16 | g + n << 8 | r + n;
+  }
+  const frame = await holdFrame(img.data, w, h), { ask } = frame;
+  // the helpers hold one frame at a time, so give way the moment a real one comes
+  frame.ask = (job, args) => { if (picked) throw new Error("rehearsal cut short"); return ask(job, args); };
+  await detectPrint(frame);
+  await solveLevels(frame, await measure(frame));
+  orientation(img, w, h);
+}
+
+let picked = false, running = Promise.resolve();
+
 async function runFile(file) {
   if (!file) return;
+  picked = true;
+  // one at a time: the helpers hold a single photo between them
+  const before = running;
+  let done;
+  running = new Promise(ok => { done = ok; });
+  await before;
+  try { await showResult(file); } finally { done(); }
+}
+
+async function showResult(file) {
   $("stage").classList.remove("on");
   try {
     const res = await process(file);
     if (!res) return;
-    const c = document.createElement("canvas");
-    c.width = res.out.width; c.height = res.out.height;
-    c.getContext("2d").putImageData(res.out, 0, 0);
-    resultCanvas = c;
+    resultCanvas = res.out;
     // The detection numbers the gates were decided on, kept reachable so
     // tools/webdetect.py can calibrate the JS thresholds against a sweep --
     // they are measured separately from Python's (canvas decoding differs), and
@@ -2121,6 +2422,9 @@ async function runFile(file) {
   }
 }
 
+if (!new URLSearchParams(location.search).has("shared"))
+  setTimeout(() => { if (!picked) running = rehearse().catch(() => {}); }, 300);
+
 $("pick").addEventListener("change", async e => {
   await runFile(e.target.files && e.target.files[0]);
   e.target.value = "";
@@ -2132,6 +2436,9 @@ $("pick").addEventListener("change", async e => {
 if (location.protocol === "https:" || location.protocol === "http:") {
   if ("serviceWorker" in navigator)
     navigator.serviceWorker.register("sw.js").catch(() => {});
+  // Have the detector loaded by the time a photo has been picked. A shared photo
+  // is already here, and shouldn't have to compete with that.
+  if (!new URLSearchParams(location.search).has("shared")) setTimeout(faceDetectors, 300);
   if (new URLSearchParams(location.search).has("shared")) {
     setStatus("opening shared photo…");
     caches.open("shared")
@@ -2154,7 +2461,7 @@ function applyRotation(fn) {
   // a quarter turn swaps dimensions, so resize the canvas before writing back
   resultCanvas.width = img.width; resultCanvas.height = img.height;
   resultCanvas.getContext("2d").putImageData(img, 0, 0);
-  drawTo($("after"), img);
+  drawTo($("after"), resultCanvas);
   setStatus("rotated — " + img.width + " × " + img.height);
 }
 $("rotL").addEventListener("click", () => applyRotation(img => rotate90(img, false)));

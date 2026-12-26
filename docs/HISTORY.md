@@ -2208,6 +2208,25 @@ the run: `082727119`, `060240923` and `042617277` turned upright, and `011234498
 `082314396` and `082549639` with stickers added. Found by comparing every output with a
 fresh run of the old code. Set them aside before forcing `chekis/main/`.
 
+## 2026-12-26 — The phone app three to six times faster
+
+Pick to result, on six photos in headless Chromium on a busy M1 Pro: single cards about
+1.8 s to 0.35 s, group photos about 1.6 s to 0.45 s. Not timed on a phone. The
+measuring passes, the final crop and the face detector are spread over background
+threads; masks are packed 32 pixels to a word; the photo is sampled once, for the crop's
+own pixels; and a made-up card is run through on load so the first real one is not the
+slow one. Decoding the JPEG and shrinking it take about 80 ms of what is left.
+
+Swept over all 288 photos against the old page. All 93 single cards are identical to the
+pixel. Of 195 group photos, every turn matches; 48 crops changed size, 45 of them by
+under 15 px and the worst (`014211016`) by 36, because the paper's extent is now read off
+the analysis copy. Levelled crops keep the old drawing's rounding down, without which
+their paper came out half a level brighter.
+
+**Reading faces off the uncorrected photo was tried and dropped.** It could overlap the
+level solve, and it matches `checleaner.py`, but `153435918` and `165923174` stopped being
+turned upright.
+
 ## Known unfixable, so nobody re-litigates them
 
 - **Blown white references.** Where the paper is already clipped in the original

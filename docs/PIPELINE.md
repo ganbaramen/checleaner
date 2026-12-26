@@ -851,9 +851,8 @@ Three things about the port are worth knowing before touching it:
   cross-origin branch — its same-origin guard would otherwise hand the runtime
   to the network and the app would quietly stop working offline.
 - **It reads the *corrected* frame**, where `checleaner.py` insists on the raw
-  one. By the time the app knows a frame is multi-print it has already built the
-  corrected canvas, and re-deriving the raw one means a second full decode on a
-  phone. Measured over 81 frames, the decisions still match.
+  one. Reading the raw one was tried on 2026-12-26, to save time, and left two
+  photos on their sides that the corrected one turns upright.
 - **The frame is squashed into a fixed 640×640.** `cv2.FaceDetectorYN` reshapes
   the network per frame; the ONNX has a hard-coded `[1,3,640,640]` input and
   onnxruntime-web cannot resize it. Measured on its own before any of this was

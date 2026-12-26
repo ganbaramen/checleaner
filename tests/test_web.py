@@ -485,13 +485,12 @@ def test_web_level_solve_keeps_its_closest_pass():
         browser = p.chromium.launch()
         page = browser.new_page()
         page.goto(f"file://{PAGE}")
-        gain = page.evaluate("""() => {
+        gain = page.evaluate("""async () => {
           const at = v => [v, v, v].map(toLinear), black = at(BLACK_TARGET);
           const script = [237.2, 236, 224, 187, 187, 187], real = measure;
           let k = 0;
           measure = () => ({ white: at(script[k++]), black, clipped: 0 });
-          const { gain } = solveLevels(new Uint8ClampedArray(16), 2, 2,
-                                       { white: at(200), black: at(4) }, null);
+          const { gain } = await solveLevels(null, { white: at(200), black: at(4) });
           measure = real;
           return [gain[0], (toLinear(WHITE_TARGET) - black[0]) / (toLinear(200) - toLinear(4))];
         }""")

@@ -198,6 +198,10 @@ desktop-only:
 - **Content reorientation is off on `file://`**, where the app keeps its manual ⟲/⟳
   buttons. Hosted, it works.
 
+**The app's script is in two parts.** `<script id="maths">` is also what its background
+threads load, so nothing in it may touch the DOM at load; the page itself is the second
+script. The threads hold one photo at a time, which is why `runFile()` queues.
+
 **Two cheaper routes to reorientation failed; don't re-propose them.** The browser's
 own `FaceDetector` never shipped unflagged, and per-print border asymmetry is a coin
 flip on merged blobs (`tools/orientcheck.py`; `docs/HISTORY.md`, 2026-08-24). The
