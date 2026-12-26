@@ -2280,11 +2280,21 @@ and real page loads, and the processor is full, so more at once does not help.
 
 **Not the same bytes.** Over the seven glare layouts and the five-shot focus set the
 mean difference is 0.6–1.8 levels of 255, with no shift in brightness and slightly more
-detail. The worst spots of each were looked at side by side. One is worse:
-in `20261226_set2` glitter now lies over a pink caption. Two shots nearly tie there, and
-the old version chose the clean one only because two specks in the other happened to pass
-for glare. One is better: a grey patch in a picture of the same layout is gone. The
-merges already adopted were not redone.
+detail. The worst spots of each were looked at side by side, and two in
+`20261226_set2` were worse: glitter over a pink caption, and desk showing along a print's
+left border. Both were near-ties the old version had won by luck, so the rules were
+fixed instead:
+
+- **Glitter over handwriting** (`SPARKLE_FROM` 1.08 to 1.12, `SPARKLE_COST` 80 to 600).
+  Glitter anyone would notice averages only 0.02 over a caption, which at 80 cost less
+  than a faint sheen. Raising the price alone, to 400, blurred a caption in
+  `20261224_set1`: pen strokes themselves score at 1.08. Glitter on written borders is
+  down 5–10% in six layouts and level in the seventh, with captions as sharp as before.
+- **Edges out of place** (`EDGE_SLACK`, 7 to 11). Where one shot is 6 px off, it has desk
+  where the others have paper, was the darkest, and won. A short grey notch is left on
+  one border of that layout, where there used to be a long strip.
+
+The merges already adopted were not redone.
 
 - Shrinking further, to 1200–1640 px, let unrelated layouts through with 70–145 inliers.
   Down to 1024–1400 px with the one-match rule they stay out, but two still layouts then

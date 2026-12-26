@@ -79,6 +79,7 @@ GLARE_FLOOR = 0.015         # linear light
 GLARE_TOL = 0.12
 GLARE_TOL_ROUGH = 0.25      # first pass, before the lighting has been evened out
 BLOWN = 0.9                 # two shots this bright agree only because both clipped
+EDGE_SLACK = 11             # px across; how far out of place an edge may be
 CRACK = 21                  # px across; a dark line thinner than this is not a clean view
 AGREE_MIN = 25              # px across; agreement narrower than this is coincidence
 AGREE_RIM = 61              # px across; how far round a dark patch it loses its vote
@@ -125,9 +126,9 @@ INK_MARGIN = 15             # px kept clear of it; strokes are detail worth havi
 GLITTER_FLOOR = 0.03        # clean paper measures 0.003-0.03, sharp or soft; glitter 0.1-1.7
 GLITTER_COST = 6.0
 GLITTER_CAP = 12.0          # on glitter and sparkle together
-SPARKLE_FROM = 1.08         # x the paper round it
+SPARKLE_FROM = 1.12         # x the paper round it; pen strokes make 1.08 of clean paper
 SPARKLE_LEVEL = 20.0
-SPARKLE_COST = 80.0
+SPARKLE_COST = 600.0        # steep: averaged over a caption, glitter anyone would see is 0.02
 
 
 @dataclass
@@ -337,7 +338,8 @@ def _excess(Y, V, tol, ink=None):
         _in_strips(strip, h)
         return out
 
-    # Grown a few px first: half a pixel off at a card edge and one shot reads dark.
+    # Grown by EDGE_SLACK first: a few px off at a card edge and one shot reads dark.
+    # At 7 across, one that sat 6 px out of place left desk along a print's border.
     # Closed first of all, because the crack between two prints is wider or narrower
     # from each side: whichever shot saw into it made the rest look lit, and the one
     # that really was, with its crack filled in by glare, won the spot. Not where
@@ -346,7 +348,7 @@ def _excess(Y, V, tol, ink=None):
         y = _blur(y, 2)
         shut = y if ink is None else np.where(
             ink, y, cv2.morphologyEx(y, cv2.MORPH_CLOSE, _disc(CRACK)))
-        return y, cv2.dilate(shut, _disc(7))
+        return y, cv2.dilate(shut, _disc(EDGE_SLACK))
     lo, grown = map(np.stack, zip(*_each(grow, Y)))
     base, base_wide = darkest(grown), darkest(wide)
     E = np.empty_like(Y)

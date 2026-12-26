@@ -221,7 +221,10 @@ def test_handwriting_comes_from_the_shot_that_has_it_sharp():
 
 def test_glitter_over_handwriting_loses_to_a_clean_shot():
     """The border's emboss sparkles between the strokes, where no paper is bare
-    enough for the glitter rule to look. The glittering shot is the sharp one."""
+    enough for the glitter rule to look. The glittering shot is the sharp one.
+
+    Faint glitter: at 0.5 it is bright enough to lose at almost any price, and a caption
+    in 20261226_set2 was left speckled by a rule this test passed."""
     # paper at the brightness it is photographed at, so a sparkle has room above it
     s = to_srgb(to_linear(_scene()) * 0.6).round().astype(np.uint8)
     x, y = _card(1, 2)[0] - CARD_W // 2, 120 + GAP + CARD_H + GAP + int(CARD_H * 0.78)
@@ -230,7 +233,7 @@ def test_glitter_over_handwriting_loses_to_a_clean_shot():
         cv2.line(s, (x + i, y + 6), (x + i + 8, y + h - 6), (200, 160, 40), 3, cv2.LINE_AA)
     lit = to_linear(s).astype(np.float32)
     gy, gx = np.mgrid[0:h, 0:w]
-    spark = 0.5 * ((gx % 9 < 3) & (gy % 9 < 3)).astype(np.float32)
+    spark = 0.2 * ((gx % 9 < 3) & (gy % 9 < 3)).astype(np.float32)
     lit[y:y + h, x:x + w] += cv2.GaussianBlur(spark, (0, 0), 0.7)[..., None]
     lit = to_srgb(np.clip(lit, 0, 1)).round().astype(np.uint8)
     soft = cv2.GaussianBlur(s, (0, 0), 1.2)
@@ -332,6 +335,21 @@ def test_a_wide_floor_does_not_teach_it_that_black_is_wood():
     desk = gm._desk(scene.mean(-1) > 0.3, scene)
     assert desk[gap][20:-20, 20:-20].all(), "the gap was taken for a picture"
     assert not desk[picture].any(), "a black backdrop was taken for desk"
+
+
+def test_an_edge_a_little_out_of_place_does_not_win_by_being_dark():
+    """The prints' edges never line up exactly. Where one shot has desk and the others
+    paper, it is the darkest and they look lit, and a strip of desk was left along the
+    border of a print in 20261226_set2."""
+    desk_to = lambda x: np.where(np.arange(300) < x, 0.03, 0.6).astype(np.float32)[None].repeat(300, 0)
+    for off in (3, 5):
+        E, _ = gm._excess(*_stack(desk_to(100), desk_to(100 + off)), gm.GLARE_TOL, np.zeros((300, 300), bool))
+        assert E[0].max() < 1, f"{off} px out, the shot with paper there scored {E[0].max():.1f}"
+    # but not so far that a streak beside the print is excused
+    lit = desk_to(100)
+    lit[100:200, 60:90] = 0.6
+    E, _ = gm._excess(*_stack(lit, desk_to(100)), gm.GLARE_TOL, np.zeros((300, 300), bool))
+    assert E[0, 150, 75] > 1
 
 
 def _stack(*frames):
