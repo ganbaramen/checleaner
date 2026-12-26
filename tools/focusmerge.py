@@ -219,7 +219,7 @@ _SIFT = threading.Lock()
 def find_features(bgr: np.ndarray):
     """SIFT keypoints as (N x 2 positions in full-size px, descriptors)."""
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-    k = -(-max(gray.shape) // MATCH_SIZE)
+    k = max(2, -(-max(gray.shape) // MATCH_SIZE))      # SIFT starts by doubling it again
     gray = shrink(gray, k)
     with _SIFT:
         kp, d = cv2.SIFT_create(nfeatures=SIFT_FEATURES).detectAndCompute(gray, None)

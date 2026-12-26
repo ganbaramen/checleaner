@@ -38,6 +38,7 @@ import cv2
 import piexif
 import tempfile
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -160,7 +161,8 @@ def results():
     paths = []
     for name, build in WEB_FIXTURES.items():
         path = os.path.join(tmp, name + ".png")
-        cv2.imwrite(path, cv2.cvtColor(build(), cv2.COLOR_RGB2BGR))
+        cv2.imwrite(path, cv2.cvtColor(build(), cv2.COLOR_RGB2BGR),
+                    [cv2.IMWRITE_PNG_COMPRESSION, 1])      # quick to write, same pixels
         paths.append(path)
     try:
         rows, errs = drive_page(paths, save=out, quiet=True)
@@ -226,7 +228,7 @@ def test_web_stands_sideways_frames_upright():
     """The app's own port of content_rotation(), on the frames whose correct
     turn is known. Same model, same thresholds, same scoring as
     `checleaner.py` -- so the numbers to match are its numbers."""
-    rows = hosted(list(REAL_REORIENT))
+    rows = hosted([*REAL_REORIENT, *REAL_UPRIGHT])      # all at once: one browser
     for stamp, want in REAL_REORIENT.items():
         got = rows[stamp]["turn"]
         assert got == str(want * 90), \
@@ -237,7 +239,7 @@ def test_web_leaves_upright_frames_alone():
     """The half that matters more. A frame already upright must not be touched:
     missing a rotation costs one look, inventing one corrupts a photo that was
     right, which is why content_rotation() only turns on a decisive margin."""
-    rows = hosted(list(REAL_UPRIGHT))
+    rows = hosted([*REAL_REORIENT, *REAL_UPRIGHT])
     for stamp in REAL_UPRIGHT:
         got = rows[stamp]["turn"]
         assert got in ("-", "0"), f"{stamp}: app turned an upright frame by {got}"
@@ -554,16 +556,17 @@ def test_web_output_hits_the_colour_targets():
     (it ranges 0.0-8.4 across them). On a cropped single the frame is one card
     and the reading is real.
     """
-    for name in WEB_KINDS:
-        if name == "shiny_wood":
-            continue      # its flat sheen is the smoothest bright patch in the frame,
-                          # so both implementations read white off it: geometry only
-        m = measure(output(name))
-        white = to_srgb(m.white)
+    # its flat sheen is the smoothest bright patch in the frame, so both
+    # implementations read white off it: geometry only
+    names = [n for n in WEB_KINDS if n != "shiny_wood"]
+    with ThreadPoolExecutor(4) as pool:
+        read = dict(zip(names, pool.map(measure, map(output, names))))
+    for name in names:
+        white = to_srgb(read[name].white)
         assert np.all(np.abs(white - 238.8) < white_slack(name)), \
             f"{name}: white landed {np.round(white, 1).tolist()}, want 238.8"
     for name in ("single", "single_upsidedown", "single_glare", "welded_glare"):
-        black = to_srgb(measure(output(name)).black)
+        black = to_srgb(read[name].black)
         assert np.all(np.abs(black - 2.2) < 1.0), \
             f"{name}: black landed {np.round(black, 2).tolist()}, want 2.2"
 

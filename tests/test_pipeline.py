@@ -43,6 +43,9 @@ from _harness import skip, run_tests
 
 
 DEFAULTS = build_parser().parse_args(["."])   # the CLI's own thresholds
+# For the tests that run a whole folder to see where files go: small crops, and in
+# this process, because starting workers takes longer than a few photos do.
+QUICK = ["--width", "600", "--jobs", "1"]
 
 DESK = np.array([95, 66, 47], np.float32)      # warm, mid-dark: red > blue, unlike paper
 BORDER = np.array([232, 232, 231], np.float32)  # bright, near-neutral: the paper frame
@@ -489,7 +492,7 @@ def test_foreign_background_is_left_out_of_desk_matching():
 
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            assert run(build_parser().parse_args([tmp])) == 0
+            assert run(build_parser().parse_args([tmp, *QUICK])) == 0
         out = buf.getvalue()
         assert "foreign.jpg" in out and "background isn't this batch's desk" in out, out
         assert "desk target" in out and "from 3 images" in out, \
@@ -1214,7 +1217,7 @@ def test_jobs_does_not_change_the_output():
         for jobs in ("1", "3"):
             out = os.path.join(tmp, "out" + jobs)
             with contextlib.redirect_stdout(io.StringIO()):
-                assert run(build_parser().parse_args([tmp, "-o", out, "--jobs", jobs])) == 0
+                assert run(build_parser().parse_args([tmp, "-o", out, "--width", "600", "--jobs", jobs])) == 0
             made.append({os.path.relpath(p, out): open(p, "rb").read()
                          for p in glob.glob(os.path.join(out, "**", "*.*"), recursive=True)})
         assert len([n for n in made[0] if n.endswith(".jpg")]) == 4, sorted(made[0])
@@ -1231,7 +1234,7 @@ def test_rerun_skips_measuring_unchanged_files():
         for i, name in enumerate(names):
             cv2.imwrite(os.path.join(tmp, name), cv2.cvtColor(make_single(seed=i * 10), cv2.COLOR_RGB2BGR))
 
-        args = build_parser().parse_args([tmp])
+        args = build_parser().parse_args([tmp, *QUICK])
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             assert run(args) == 0
@@ -1257,7 +1260,7 @@ def test_rerun_skips_measuring_unchanged_files():
             "the deleted output should have been regenerated in the same place"
 
         # --force must ignore the cache regardless of what's on disk
-        force_args = build_parser().parse_args([tmp, "--force"])
+        force_args = build_parser().parse_args([tmp, "--force", *QUICK])
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             assert run(force_args) == 0

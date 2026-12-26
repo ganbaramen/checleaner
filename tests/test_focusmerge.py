@@ -180,6 +180,18 @@ def make_pair(moved=None, seed=4, barrel=5.0, exposure=EXPOSURE, dx=17.0,
     return f1, f2
 
 
+@functools.lru_cache(None)
+def _merged():
+    """The plain pair merged, once for the tests that only look at the result."""
+    return merge(make_pair(), ["f1", "f2"])
+
+
+@functools.lru_cache(None)
+def _aligned():
+    f1, f2 = make_pair()
+    return align(f1, f2, "f2")
+
+
 def _halves(img):
     """(left, right) sharpness, sampled well inside each edge so the fixture's
     soft middle and the frame border stay out of both numbers."""
@@ -199,7 +211,7 @@ def test_merge_takes_the_sharp_side_of_each_frame():
     still pass a test that only asked the output to beat the worse frame.
     """
     f1, f2 = make_pair()
-    out, reports = merge([f1, f2], ["f1", "f2"])
+    out, reports = _merged()
     assert not any(r.failed for r in reports), [r.failed for r in reports]
 
     l1, r1 = _halves(f1)
@@ -216,7 +228,7 @@ def test_output_keeps_the_reference_frame():
     where it already won. A merge that quietly reframes would break every
     downstream assumption checleaner makes about the photo."""
     f1, f2 = make_pair()
-    out, _ = merge([f1, f2], ["f1", "f2"])
+    out, _ = _merged()
     assert out.shape == f1.shape, (out.shape, f1.shape)
     h, w = f1.shape[:2]
     # deep in frame 1's sharp half, the merge is frame 1
@@ -250,12 +262,12 @@ def test_merge_is_anchored_to_the_reference_tone():
         assert abs(err) < 0.005, \
             f"{name} gain {still.gains[c]:.4f} is {err:+.2%} off {1 / EXPOSURE:.4f}"
 
-    f1, f2 = make_pair()
-    lin, valid, rep = align(f1, f2, "f2")
+    f1, _ = make_pair()
+    lin, valid, rep = _aligned()
     for c, name in enumerate("BGR"):
         assert abs(rep.gains[c] - 1 / EXPOSURE) < 0.01, \
             f"{name} gain {rep.gains[c]:.3f}, expected {1 / EXPOSURE:.3f}"
-    out, _ = merge([f1, f2], ["f1", "f2"])
+    out, _ = _merged()
     h, w = out.shape[:2]
     box = (slice(h//4, 3*h//4), slice(int(.15*w), int(.85*w)))
     for c, name in enumerate("BGR"):
@@ -268,8 +280,8 @@ def test_merge_is_anchored_to_the_reference_tone():
 # ------------------------------------------------------------------- alignment
 
 def test_alignment_lands_the_frames_on_each_other():
-    f1, f2 = make_pair()
-    lin, valid, rep = align(f1, f2, "f2")
+    f1, _ = make_pair()
+    lin, valid, rep = _aligned()
     assert not rep.failed, rep.failed
     assert rep.inliers > MIN_INLIERS, rep.inliers
     assert rep.reproj < 2.0, f"homography reprojection {rep.reproj:.2f}px"
@@ -326,8 +338,8 @@ def test_the_switch_between_frames_is_gradual():
     covered. A hard per-pixel pick steps by a whole 1.0; the blurred decision tops
     out around 0.25, and its 99.9th percentile is a twentieth of that.
     """
-    f1, f2 = make_pair()
-    lin, valid, _ = align(f1, f2, "f2")
+    f1, _ = make_pair()
+    lin, valid, _ = _aligned()
     W = blend_weights([to_linear(f1), lin],
                       [np.ones(f1.shape[:2], bool), valid])[0]
     core = cv2.erode(valid.astype(np.uint8), np.ones((81, 81), np.uint8))[:-1, :-1] > 0
@@ -592,4 +604,4 @@ def test_cli_rejects_an_extension_opencv_cannot_write_before_doing_the_work():
 
 
 if __name__ == "__main__":
-    sys.exit(run_tests(globals()))
+    sys.exit(run_tests(globals(), shared=[("_merged", "_aligned")], jobs=3))

@@ -27,7 +27,7 @@ sys.path.insert(0, os.path.join(REPO, "tests"))
 
 from checleaner import to_linear, to_srgb
 from tools import glaremerge as gm
-from tools.focusmerge import linear_table, to_srgb8
+from tools.focusmerge import Reference, linear_table, to_srgb8
 from _harness import skip, run_tests
 from test_focusmerge import _cards, CARD_W, CARD_H, GAP
 
@@ -71,11 +71,32 @@ def _card(r, c):
             120 + GAP + r * (CARD_H + GAP) + int(CARD_H * 0.38))
 
 
+_LANDED = []
+
+
+def _onto(scene, img):
+    """gm.align(scene, img), remembering the last few: finding points to match is most
+    of the work here, and the same scene and merge are asked about again and again."""
+    for a, b, landed in _LANDED:
+        if a is scene and b is img:
+            return landed
+    ref = next((r for a, r in _SCENES if a is scene), None)
+    if ref is None:
+        ref = Reference(scene)
+        _SCENES.append((scene, ref))
+    landed = gm.align(ref, img, "", refine=False)
+    _LANDED.append((scene, img, landed))
+    del _LANDED[:-4], _SCENES[:-2]
+    return landed
+
+
+_SCENES = []
+
+
 def _error(out, scene, x, y, half=45):
     """Mean error of `out` against the clean scene around a scene point, after
     registering the two -- a crop and a sub-pixel level are not errors."""
-    H = gm.align(scene, out, "out", refine=False)
-    lin, valid, rep = H
+    lin, valid, rep = _onto(scene, out)
     assert not rep.failed, rep.failed
     a = cv2.GaussianBlur(to_srgb(np.clip(lin, 0, 1)), (0, 0), 3)
     b = cv2.GaussianBlur(scene.astype(np.float32), (0, 0), 3)
@@ -133,10 +154,17 @@ def test_the_straightest_shot_is_the_reference():
     assert [r.reference for r in reports] == [False, True, False]
 
 
-def test_near_ties_go_to_the_first_shot_given():
+@functools.lru_cache(None)
+def _two_glaring_alike():
+    """All but equally straight, and blown out in the same place."""
     s = _scene()
-    shots = [_shoot(s, _tilt(s.shape, 0.8, 0)), _shoot(s)]
-    _, reports, _ = gm.merge(shots, f35s=[F35] * 2)
+    spot = [(*_card(1, 2), 70, 50, 3.0)]
+    return gm.merge([_shoot(s, _tilt(s.shape, 0.8, 0), spot), _shoot(s, None, spot)], f35s=[F35] * 2)
+
+
+def test_near_ties_go_to_the_first_shot_given():
+    _, reports, _ = _two_glaring_alike()
+    assert reports[0].tilt > reports[1].tilt, "the second has to be the straighter one"
     assert reports[0].reference
 
 
@@ -183,7 +211,7 @@ def test_handwriting_comes_from_the_shot_that_has_it_sharp():
     out, _, _ = gm.merge(shots, f35s=[F35] * 4)
 
     def detail(img):
-        lin, _, rep = gm.align(s, img, "", refine=False)
+        lin, _, rep = _onto(s, img)
         g = to_srgb(np.clip(lin, 0, 1)).astype(np.float32).mean(-1)
         lap = cv2.Laplacian(cv2.GaussianBlur(g, (0, 0), 1.5), cv2.CV_32F, ksize=3)
         return np.array([lap[y - 25:y + 25, x - 90:x + 90].std() for x, y in spots])
@@ -207,7 +235,7 @@ def test_glitter_over_handwriting_loses_to_a_clean_shot():
     lit = to_srgb(np.clip(lit, 0, 1)).round().astype(np.uint8)
     soft = cv2.GaussianBlur(s, (0, 0), 1.2)
     out, _, _ = gm.merge([lit, soft, _shoot(soft, _tilt(s.shape, 5, 0))], f35s=[F35] * 3)
-    lin, _, rep = gm.align(s, out, "", refine=False)
+    lin, _, rep = _onto(s, out)
     assert not rep.failed
     got = to_srgb(np.clip(lin, 0, 1)).astype(np.float32)[y + 8:y + h - 8, x + 14:x + w - 14].mean(-1)
     was = lit[y + 8:y + h - 8, x + 14:x + w - 14].astype(np.float32).mean(-1)
@@ -226,7 +254,7 @@ def test_a_shot_is_trusted_less_beside_its_own_reflection():
     shots = [_shoot(s, None, [lamp], [band]),
              _shoot(cv2.GaussianBlur(s, (0, 0), 0.4), _tilt(s.shape, 6, 0))]
     out, _, _ = gm.merge(shots, f35s=[F35] * 2)
-    lin, _, rep = gm.align(s, out, "", refine=False)
+    lin, _, rep = _onto(s, out)
     v = to_srgb(np.clip(lin, 0, 1)).astype(np.float32).mean(-1)
     step = abs(v[y - 25:y + 25, x - 30:x - 20].mean() - v[y - 25:y + 25, x - 58:x - 48].mean())
     assert step < 2, f"the band's outline is there, {step:.1f} levels deep"
@@ -251,7 +279,7 @@ def test_the_desk_is_not_left_blotched():
     out, _, _ = gm.merge(shots, f35s=[F35] * 3)
 
     def steepest(img):
-        lin, valid, _ = gm.align(s, img, "", refine=False)
+        lin, valid, _ = _onto(s, img)
         g = cv2.GaussianBlur(to_srgb(np.clip(lin, 0, 1)).astype(np.float32).mean(-1), (0, 0), 6)
         slope = np.hypot(cv2.Sobel(g, cv2.CV_32F, 1, 0) / 8, cv2.Sobel(g, cv2.CV_32F, 0, 1) / 8)
         desk = np.zeros((h, w), bool)
@@ -388,10 +416,7 @@ def test_flow_is_carried_under_a_reflection_not_dropped():
 
 
 def test_glare_in_every_shot_is_owned_up_to():
-    s = _scene()
-    spot = [(*_card(1, 2), 70, 50, 3.0)]
-    _, _, stats = gm.merge([_shoot(s, None, spot), _shoot(s, _tilt(s.shape, 6, 0), spot)],
-                           f35s=[F35] * 2)
+    _, _, stats = _two_glaring_alike()
     assert stats["stuck"] > 0.001, stats
 
 
@@ -512,4 +537,4 @@ def test_real_set_two():
 
 
 if __name__ == "__main__":
-    sys.exit(run_tests(globals(), shared=[("_three_glaring",)], jobs=3))
+    sys.exit(run_tests(globals(), shared=[("_three_glaring",), ("_two_glaring_alike",)], jobs=3))

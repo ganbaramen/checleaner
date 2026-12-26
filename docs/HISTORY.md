@@ -2254,7 +2254,7 @@ because the levelling reads the corrected frame, and one card back (`035651788`)
 cropped where it was left whole. `082648513` gained a "desk still on the top edge"
 warning that is false: its crop is the same, and the dark there is pink marker.
 
-## 2026-12-26 — The merge tools about ten times faster, the tests about five
+## 2026-12-26 — The merge tools about ten times faster, the tests about six
 
 Old and new run in turn on a Mac busy with other work; seconds, reading and writing the
 photos left out for the tools.
@@ -2264,18 +2264,19 @@ photos left out for the tools.
 | focusmerge, 5 shots | 14.3 | 1.4 |
 | glaremerge, 3 shots (`20261224_set2`) | 24.2 | 2.9 |
 | glaremerge, 5 shots (`20261225_set1`) | 55.3 | 3.9 |
-| `test_glaremerge.py` | 291 | 32 |
+| `test_glaremerge.py` | 291 | 26 |
 | `test_webfocus.py` | 20 | 5 |
-| `test_pipeline.py` | 26 | 12 |
-| `test_web.py` | 29 | 21 |
-| `test_focusmerge.py` | 15 | 10 |
+| `test_pipeline.py` | 26 | 9 |
+| `test_web.py` | 29 | 20 |
+| `test_focusmerge.py` | 15 | 3 |
 
 Most of it was memory: full-size float frames, several per shot, on a machine with none
 to spare. Shots are now held as 8-bit pixels with the map they were resampled through,
 and blended a strip at a time. The rest is matching on a 2048 px copy, one cubic
 resample where there were two or three Lanczos ones, and blurs done on small grids. The
 test runner uses several processes; the glaremerge suite only three, since six ran out
-of memory and took longer.
+of memory and took longer. What is left in the suites is spread evenly over real merges
+and real page loads, and the processor is full, so more at once does not help.
 
 **Not the same bytes.** Over the seven glare layouts and the five-shot focus set the
 mean difference is 0.6–1.8 levels of 255, with no shift in brightness and slightly more
@@ -2286,6 +2287,8 @@ for glare. One is better: a grey patch in a picture of the same layout is gone. 
 merges already adopted were not redone.
 
 - Shrinking further, to 1200–1640 px, let unrelated layouts through with 70–145 inliers.
+  Down to 1024–1400 px with the one-match rule they stay out, but two still layouts then
+  come within a tile of the "moved" warning, so photos stay at 2048.
 - The first fast version called a still print moved (`152242224`): see `REFIT_PX`.
 
 ## Known unfixable, so nobody re-litigates them
