@@ -1282,7 +1282,34 @@ through, and where its own streak is in the way the veiled ones fill in, so a da
 backdrop can change shade partway across. More angles are the cure.
 
 Everything is decided on 2000 px copies and applied at full size. Four 12 MP shots
-take about 35 s and 7 GB at peak.
+take about 4 s and 2.3 GB at peak.
+
+### On the phone: `glaremerge.html`
+
+Not a port. The page runs `tools/glaremerge.py` itself in Pyodide, which is Python, numpy
+and OpenCV built for the browser. focusmerge could be rewritten by hand; this rests on
+SIFT, dense optical flow and a line detector, and on some sixty constants that would need
+calibrating a second time and then again after every fix. So the page and the tool cannot
+drift. What it costs:
+
+- **A 20 MB download**, once. The service worker keeps it, so later merges work offline.
+- **One core and no vector instructions**: 35–50 s for three or four shots on the Mac that
+  takes 4 s natively. A phone is slower; it has not been timed on one. `tell` in `merge()`
+  is there so the page can say what it is doing.
+- **Memory.** 1.6 GB for three 12.5 Mpx shots, 1.9 for four. Past `MAX_TOTAL_MPX` = 52 in
+  total the shots are scaled down together, and the page says so. If memory still runs out
+  it tries again with half the pixels. A phone may instead close the page without a word,
+  so a note is kept while a merge is on screen, and finding it on the next visit lowers
+  the limit for good.
+
+Two things in the tool are the way they are for this. A disc is dilated as a set of boxes
+(`_each_box`): same bytes, and half the time in a browser went on discs. And `_descend` is
+scipy's Nelder-Mead written out, which saves a 14 MB download. Both are pinned to the
+originals by tests.
+
+The answer is the desktop's but not its bytes, since OpenCV is 4.11 there. On the three
+sets of 2026-12-26 the shots' shares agree to a point and the mean difference is 1.2–1.9
+levels of 255.
 
 ---
 

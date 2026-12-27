@@ -15,6 +15,7 @@ checleaner/
   checleaner.html        single-file phone app, same pipeline ported to JS
   focusmerge.html        single-file phone page for tools/focusmerge.py — a
                            separate page, not a mode of the app (see below)
+  glaremerge.html        phone page that runs tools/glaremerge.py itself, in the browser
   CLAUDE.md              this file
   README.md              project overview
   docs/PIPELINE.md       the algorithm, why each step is the way it is
@@ -27,15 +28,18 @@ checleaner/
   tools/glaremerge.py    merges several shots from different angles into one that is
                            straight-on with no reflections — same idea, by hand
   tools/webfocus.py      the same, for focusmerge.html — drives the page under Playwright
+  tools/webglare.py      the same, for glaremerge.html; --desktop measures it against the tool
   tests/_harness.py      the skip and standalone runner the suites share
   tests/test_pipeline.py regression tests for checleaner.py
   tests/test_web.py      the same, for checleaner.html — drives the page under Playwright
   tests/test_focusmerge.py  regression tests for tools/focusmerge.py
   tests/test_glaremerge.py  regression tests for tools/glaremerge.py
   tests/test_webfocus.py    the same, for focusmerge.html — drives the page under Playwright
+  tests/test_webglare.py    what is glaremerge.html's own: loading, wording, saving, memory
   web/                   PWA assets (manifest, service worker, icons) for the hosted app
   web/face_detection_yunet_2023mar.onnx  the face model, MIT, identical to checleaner.py's
-  .github/workflows/pages.yml  publishes checleaner.html to GitHub Pages over HTTPS
+  web/piexif-1.1.3-py2.py3-none-any.whl  EXIF for glaremerge.html, MIT, the wheel from PyPI
+  .github/workflows/pages.yml  publishes the phone pages to GitHub Pages over HTTPS
   chekis/                source photos, gitignored — never committed
     main/                 most photos land here
       raw/                  shots superseded by a focusmerge output — kept, not run
@@ -92,7 +96,7 @@ run()'s single/single?/multi verdict in under a second each, from the same
 
 The pages open directly in a browser; there is no build step.
 `tools/webdetect.py` drives `checleaner.html` under Playwright, and
-`tools/webfocus.py` does the same for `focusmerge.html`. Playwright is dev-only:
+`tools/webfocus.py` and `tools/webglare.py` do the same for the two merge pages. Playwright is dev-only:
 `pip install playwright && playwright install chromium`.
 
 ```bash
@@ -165,6 +169,17 @@ straightens the perspective. `docs/PIPELINE.md` § Removing reflections.
   constants enforce it.
 - It shares focusmerge's `align()`; run both suites after touching that.
 
+`glaremerge.html` is glaremerge on the phone, and **not a port: it runs the same
+`.py` files**, in Pyodide. `docs/PIPELINE.md` § On the phone: `glaremerge.html`.
+
+- A change to the tool is a change to the page, live on the next push. Run
+  `tests/test_webglare.py` too: OpenCV is older there (4.11), and there are no threads.
+- **Nothing `glaremerge.py` imports may need more than numpy and OpenCV.** Whatever else
+  `checleaner.py` imports at the top is stubbed out in the page.
+- Memory is its limit (1.9 GB for four shots), so watch what a change does to the peak.
+- It only works over http, so drive it with `tools/webglare.py`, not from `file://`.
+- The Pyodide version is pinned in the page and in `web/sw.js`. Change both.
+
 `focusmerge.html` is the same job as focusmerge on the phone:
 
 - **It is a separate page on purpose; do not fold it into `checleaner.html`.** The
@@ -183,7 +198,8 @@ straightens the perspective. `docs/PIPELINE.md` § Removing reflections.
 ## Hosting
 
 `.github/workflows/pages.yml` publishes `checleaner.html` as the GitHub Pages site
-root, with `focusmerge.html` and the `web/` PWA assets beside it. **The workflow
+root, with the two merge pages, the Python that `glaremerge.html` runs and the `web/` PWA
+assets beside it. **The workflow
 copies, it doesn't fork**: edit the files at the repo root, never a published copy.
 The PWA parts (install, offline cache, Android share target) disable themselves off
 http/https, which is why the tools can drive the local files directly.

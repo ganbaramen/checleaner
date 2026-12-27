@@ -23,6 +23,7 @@ the reference (`--ref` overrides), gets its remaining tilt taken out, and gives
 the output its framing and EXIF. docs/PIPELINE.md § Removing reflections has the
 method and where the constants came from.
 """
+import functools
 import os
 import sys
 import argparse
@@ -31,7 +32,6 @@ from dataclasses import dataclass
 
 import cv2
 import numpy as np
-from scipy.optimize import minimize
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from checleaner import to_srgb, _copy_exif
@@ -168,8 +168,41 @@ def _scale(shape) -> int:
     return max(1, round(max(shape[:2]) / ANALYSIS))
 
 
-def _disc(k):
-    return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+@functools.cache
+def _boxes(k):
+    """A disc `k` px across as the boxes it is made of: (width, height) each."""
+    wide = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)).sum(1)
+    return [(int(w), int((wide >= w).sum())) for w in np.unique(wide)]
+
+
+def _each_box(op, pick, x, k, **kw):
+    """Dilate or erode by a disc, a box at a time. The answer is the same to the bit,
+    but cv2 takes a box in one pass whatever its size and a disc pixel by pixel. That
+    was half of the whole merge in a browser, where it has no vector instructions."""
+    x = np.asarray(x)
+    out = None
+    for box in _boxes(k):
+        part = op(x, np.ones(box[::-1], np.uint8), **kw)
+        out = part if out is None else pick(out, part, dst=out)
+    return out
+
+
+def _dilate(x, k):
+    return _each_box(cv2.dilate, cv2.max, x, k)
+
+
+def _erode(x, k, **kw):
+    return _each_box(cv2.erode, cv2.min, x, k, **kw)
+
+
+def _open(x, k):
+    """Drop whatever a disc `k` px across doesn't fit into."""
+    return _dilate(_erode(x, k), k)
+
+
+def _close(x, k):
+    """Fill whatever gaps a disc `k` px across doesn't fit into."""
+    return _erode(_dilate(x, k), k)
 
 
 def _luma(lin):
@@ -215,6 +248,40 @@ def _card_lines(img: np.ndarray):
     return L[ok] * k, ln[ok]
 
 
+def _descend(cost, at, xtol=1e-6, ftol=1e-3, rounds=2000):
+    """The minimum near `at`, by Nelder-Mead. Written out, and step for step what scipy
+    does, because it was all this used scipy for and the phone page would have to
+    download that: 14 MB, two thirds as much again as everything else it needs."""
+    at = np.asarray(at, float)
+    pts = [at]
+    for i in range(len(at)):
+        p = at.copy()
+        p[i] = p[i] * 1.05 if p[i] else 0.00025
+        pts.append(p)
+    pts, cs = np.array(pts), np.array([cost(p) for p in pts])
+    for _ in range(rounds):
+        order = np.argsort(cs)
+        pts, cs = pts[order], cs[order]
+        if np.abs(pts[1:] - pts[0]).max() <= xtol and np.abs(cs[1:] - cs[0]).max() <= ftol:
+            break
+        mid = pts[:-1].sum(0) / (len(pts) - 1)
+
+        def along(t):
+            p = (1 + t) * mid - t * pts[-1]
+            return cost(p), p
+        best = across = along(1)
+        if across[0] < cs[0]:
+            best = min(across, along(2), key=lambda t: t[0])
+        elif across[0] >= cs[-2]:
+            best = along(0.5) if across[0] < cs[-1] else along(-0.5)
+            if best[0] > min(across[0], cs[-1]):
+                pts[1:] = pts[0] + 0.5 * (pts[1:] - pts[0])
+                cs[1:] = [cost(p) for p in pts[1:]]
+                continue
+        cs[-1], pts[-1] = best
+    return pts[np.argmin(cs)]
+
+
 def straighten(img: np.ndarray, f35: float = None):
     """The homography that undoes the camera's tilt, as (H, tilt degrees, level).
 
@@ -251,8 +318,7 @@ def straighten(img: np.ndarray, f35: float = None):
     v = min(((x, y, z) for x in grid for y in grid
              for z in np.radians(np.arange(-12, 13, 4))), key=lambda v: cost(v, 3.0))
     for scale in (3.0, 1.0, 0.5):
-        v = minimize(cost, v, args=(scale,), method="Nelder-Mead",
-                     options=dict(xatol=1e-6, fatol=1e-3, maxiter=2000)).x
+        v = _descend(lambda v: cost(v, scale), v)
     R = cv2.Rodrigues(np.asarray(v, float))[0]
     level = float(ln[np.abs(off_axis(v)) < 1].sum() / ln.sum())
     if level < MIN_LEVEL:
@@ -317,7 +383,7 @@ def _excess(Y, V, tol, ink=None):
             gap[s] = (second - first) / (GLARE_FLOOR + tol * second)
         _in_strips(rank, h)
         # Two streaks that cross in brightness match too, along a thin line
-        agree = cv2.morphologyEx(agree, cv2.MORPH_OPEN, _disc(AGREE_MIN)) > 0
+        agree = _open(agree, AGREE_MIN) > 0
         np.put_along_axis(dark, order[:1].astype(np.intp), np.where(agree, gap, 0)[None], 0)
 
         # It loses its vote out to the rim of the patch as well. There it falls
@@ -326,7 +392,7 @@ def _excess(Y, V, tol, ink=None):
         def unseat(d, v):
             d = d >= 1
             if d.any():
-                v &= ~((cv2.dilate(d.astype(np.uint8), _disc(AGREE_RIM)) > 0) & agree)
+                v &= ~((_dilate(d.astype(np.uint8), AGREE_RIM) > 0) & agree)
         _each(unseat, dark, voters)
 
     def darkest(x):
@@ -347,8 +413,8 @@ def _excess(Y, V, tol, ink=None):
     def grow(y):
         y = _blur(y, 2)
         shut = y if ink is None else np.where(
-            ink, y, cv2.morphologyEx(y, cv2.MORPH_CLOSE, _disc(CRACK)))
-        return y, cv2.dilate(shut, _disc(EDGE_SLACK))
+            ink, y, _close(y, CRACK))
+        return y, _dilate(shut, EDGE_SLACK)
     lo, grown = map(np.stack, zip(*_each(grow, Y)))
     base, base_wide = darkest(grown), darkest(wide)
     E = np.empty_like(Y)
@@ -386,7 +452,7 @@ def _paper_white(typical):
     with its outline broken the picture inside passed for open desk."""
     top = float(np.percentile(typical, 97))
     s = cv2.resize(typical, None, fx=0.125, fy=0.125, interpolation=cv2.INTER_AREA)
-    s = _blur(cv2.dilate(s, _disc(int(WHITE_REACH / 4) | 1)), WHITE_REACH / 16)
+    s = _blur(_dilate(s, int(WHITE_REACH / 4) | 1), WHITE_REACH / 16)
     s = cv2.resize(s, typical.shape[1::-1], interpolation=cv2.INTER_LINEAR)
     return np.clip(s, WHITE_MIN * top, top)
 
@@ -406,7 +472,7 @@ def _halo(E):
     where the merge crossed from one to the other the band's outline was left on a
     plain backdrop. What does give it away is where it is.
     """
-    big = cv2.morphologyEx((E > HALO_FROM).astype(np.uint8), cv2.MORPH_OPEN, _disc(HALO_MIN))
+    big = _open((E > HALO_FROM).astype(np.uint8), HALO_MIN)
     if not big.any():
         return np.zeros(E.shape, np.float32)
     return np.clip(1 - cv2.distanceTransform(1 - big, cv2.DIST_L2, 5) / HALO_REACH, 0, 1)
@@ -416,7 +482,7 @@ def _desk(pale, colour):
     """1 on the desk, 0 on the prints: whatever paper doesn't enclose, plus any gap
     it does enclose that is the colour of the wood outside. By shape alone a gap
     with prints all round it is a picture, and it was blotched for being one."""
-    shut = cv2.morphologyEx(pale.astype(np.uint8), cv2.MORPH_CLOSE, _disc(INK_MARGIN))
+    shut = _close(pale.astype(np.uint8), INK_MARGIN)
     outer = cv2.findContours(shut, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]
     big = [c for c in outer if cv2.contourArea(c) > DESK_MIN_PRINT * pale.size]
     prints = cv2.drawContours(np.zeros(pale.shape, np.uint8), big, -1, 1, cv2.FILLED)
@@ -430,7 +496,7 @@ def _desk(pale, colour):
     c = cv2.log(np.maximum(_blur(colour, 6), 1e-4))
     open_desk = desk & (colour.max(-1) > 0)
     near = cv2.distanceTransform(1 - prints, cv2.DIST_L2, 5) < DESK_REACH
-    wood = c[near & (cv2.erode(open_desk.astype(np.uint8), _disc(DESK_CLEAR), borderValue=1) > 0)]
+    wood = c[near & (_erode(open_desk.astype(np.uint8), DESK_CLEAR, borderValue=1) > 0)]
     if len(wood) < DESK_GAP_MIN:
         return desk.astype(np.float32)
     wood = wood[::len(wood) // DESK_SAMPLE + 1]
@@ -448,7 +514,7 @@ def _desk(pale, colour):
         like[s] = ((d @ inv) * d).sum(-1) < DESK_SIGMA ** 2
     _in_strips(strip, len(like))
     hole = prints & (1 - shut)
-    core = cv2.erode(hole, _disc(DESK_CLEAR)) > 0
+    core = _erode(hole, DESK_CLEAR) > 0
     n, label = cv2.connectedComponents(hole)
     size = np.bincount(label[core], minlength=n)
     match = np.bincount(label[core & like], minlength=n)
@@ -578,8 +644,11 @@ def _biggest_rect(ok: np.ndarray):
 
 
 def merge(shots: list, names: list = None, f35s: list = None, ref: int = None,
-          level: bool = True):
+          level: bool = True, tell=lambda step: None):
     """Merge shots of one layout. Returns (uint8 BGR, reports, stats).
+
+    `tell` is called with a few words as each step starts. The phone page shows them,
+    since a merge there is minutes of nothing otherwise.
 
     `stats` says what the merge could not vouch for: `one_shot`, the share of the
     output only one shot covers, where a reflection has nothing to be compared
@@ -589,6 +658,7 @@ def merge(shots: list, names: list = None, f35s: list = None, ref: int = None,
     f35s = f35s or [None] * len(shots)
     reports = [ShotReport(name=n) for n in names]
 
+    tell("finding the prints")
     looking = [_SHOTS.submit(find_features, s) for s in shots]
     fits = _each(straighten, shots, f35s)
     features = [f.result() for f in looking]
@@ -600,6 +670,7 @@ def merge(shots: list, names: list = None, f35s: list = None, ref: int = None,
         ref = 0 if np.isinf(low) else next(i for i, t in enumerate(tilts)
                                            if t <= low + REF_TIE)
     reports[ref].reference = True
+    tell("lining the shots up")
     ref_img, ref_valid, L = _apply_level(shots[ref], fits[ref][0] if level else None)
     at, desc = features[ref]
     if len(at):
@@ -635,6 +706,7 @@ def merge(shots: list, names: list = None, f35s: list = None, ref: int = None,
     h, w = Y.shape[1:]
 
     # --- parallax between stacked prints
+    tell("matching the prints' heights")
     E, _ = _excess(Y, V, GLARE_TOL_ROUGH)
 
     def settle(i):
@@ -656,6 +728,7 @@ def merge(shots: list, names: list = None, f35s: list = None, ref: int = None,
         Y[i] *= light[i]
     _each(relight, range(1, n))
 
+    tell("finding the reflections")
     # Pen strokes are thin enough to blur into the paper in what follows, and then
     # the sharp shot's handwriting is what gets punished. Ink has a colour (or is
     # black) in whichever shot shows it best; glitter is as white as paper.
@@ -671,14 +744,14 @@ def merge(shots: list, names: list = None, f35s: list = None, ref: int = None,
         tint = top - cv2.min(cv2.min(r, g), b) > INK_CHROMA * top
         return v & (tint | (top < 0.4)), v & tint & (top >= 0.4)
     ink, coloured = (np.any(m, 0) for m in zip(*_each(find_ink, C, Y, V)))
-    E, base = _excess(Y, V, GLARE_TOL, cv2.dilate(coloured.astype(np.uint8), _disc(5)) > 0)
+    E, base = _excess(Y, V, GLARE_TOL, _dilate(coloured.astype(np.uint8), 5) > 0)
 
     # --- did anything move? Asked last, because before the flow parallax looks
     # exactly like a nudged print. Glare can't be masked out here: a print that
     # moved differs from itself as much as a streak does, and would be masked with
     # it. But a streak correlates with nothing, so it upsets a tile or two at
     # most (3 on the real shots) where a print takes a whole patch of them.
-    grown = _each(lambda e: cv2.dilate(np.minimum(e, GLARE_CAP), _disc(GLARE_GROW)), E)
+    grown = _each(lambda e: _dilate(np.minimum(e, GLARE_CAP), GLARE_GROW), E)
     clean = [(g < 1) & v for g, v in zip(grown, V)]
     grey = _each(lambda y: to_srgb(y).astype(np.float32), Y)
     for i in range(1, n):
@@ -687,6 +760,7 @@ def merge(shots: list, names: list = None, f35s: list = None, ref: int = None,
         size = cv2.connectedComponentsWithStats(off.astype(np.uint8))[2][1:, cv2.CC_STAT_AREA]
         reports[idx[i]].moved = int(size[size >= MOVE_TILES].sum())
 
+    tell("choosing the clean view of each spot")
     # --- choose: least reflection first, best focus among those
     glare = np.stack([_blur(g, 5) for g in grown])
     # On bare paper the focus rule runs backwards. The border is embossed, and lit
@@ -700,15 +774,14 @@ def merge(shots: list, names: list = None, f35s: list = None, ref: int = None,
     typical = _typical(Y, V)
     white = _paper_white(typical)
     pale = (_blur(typical, 2) > BARE * white) & (base > BARE / 2 * white)
-    paper = cv2.erode((pale & ~ink).astype(np.float32), _disc(INK_MARGIN))
+    paper = _erode((pale & ~ink).astype(np.float32), INK_MARGIN)
     bare = _blur(paper, GLITTER_SIGMA)
     # The border with its handwriting filled back in: captions want the sharp shot
-    border = np.maximum(bare, _blur(cv2.morphologyEx(
-        pale.astype(np.float32), cv2.MORPH_CLOSE, _disc(INK_MARGIN)), 3))
+    border = np.maximum(bare, _blur(_close(pale.astype(np.float32), INK_MARGIN), 3))
     # Handwriting is left out of `paper`, so glitter over a caption went uncounted.
     # But a sparkle is brighter than the paper round it and ink never is.
-    written = cv2.morphologyEx(pale.astype(np.uint8), cv2.MORPH_CLOSE, _disc(INK_MARGIN))
-    written = cv2.erode(written, _disc(9)).astype(np.float32)
+    written = _close(pale.astype(np.uint8), INK_MARGIN)
+    written = _erode(written, 9).astype(np.float32)
     blank = (pale & ~ink).astype(np.float32)
     under, over_written = _blur(blank, SPARKLE_LEVEL) + 1e-3, _blur(written, GLITTER_SIGMA) + 1e-2
 
@@ -747,6 +820,7 @@ def merge(shots: list, names: list = None, f35s: list = None, ref: int = None,
     even, some = _even_weights(E, V, desk)
     wt += desk * some * (even - wt)
 
+    tell("putting it together")
     out = np.empty((H, W, 3), np.uint8)
     seen, stuck = np.empty((H, W), bool), np.empty((H, W), bool)
 

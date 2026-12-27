@@ -466,6 +466,34 @@ def test_a_view_no_camera_could_have_is_refused():
         assert not _plausible(H, shape, shape), H
 
 
+def test_a_disc_made_of_boxes_is_the_same_disc():
+    rng = np.random.default_rng(0)
+    x = cv2.GaussianBlur(rng.random((200, 240), np.float32), (0, 0), 2)
+    for k in (5, 9, 11, 15, 21, 25, 41, 51, 61):
+        disc = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+        for y in (x, (x > 0.52).astype(np.uint8)):
+            assert np.array_equal(gm._dilate(y, k), cv2.dilate(y, disc)), k
+            assert np.array_equal(gm._erode(y, k), cv2.erode(y, disc)), k
+            assert np.array_equal(gm._erode(y, k, borderValue=1),
+                                  cv2.erode(y, disc, borderValue=1)), k
+            assert np.array_equal(gm._close(y, k), cv2.morphologyEx(y, cv2.MORPH_CLOSE, disc)), k
+            assert np.array_equal(gm._open(y, k), cv2.morphologyEx(y, cv2.MORPH_OPEN, disc)), k
+
+
+def test_descend_takes_the_steps_scipy_does():
+    from scipy.optimize import minimize
+    rng = np.random.default_rng(0)
+    for i in range(20):
+        A, b = rng.normal(size=(40, 3)), rng.normal(size=40)
+        start = rng.normal(size=3) * (i % 3 > 0)       # some from exactly zero
+
+        def cost(v):
+            return float((1 - np.exp(-(A @ np.asarray(v) - b) ** 2)).sum())
+        want = minimize(cost, start, method="Nelder-Mead",
+                        options=dict(xatol=1e-6, fatol=1e-3, maxiter=2000)).x
+        assert np.allclose(gm._descend(cost, start), want, atol=1e-9)
+
+
 def test_biggest_rect():
     ok = np.zeros((20, 30), bool)
     ok[3:17, 5:25] = True

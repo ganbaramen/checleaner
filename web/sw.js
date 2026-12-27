@@ -2,7 +2,7 @@
    Two jobs: keep the app usable offline once installed, and receive an image
    shared to it from the Android share sheet (Web Share Target). Bump VERSION
    to force clients onto a new app shell. */
-const VERSION = "checleaner-v5";
+const VERSION = "checleaner-v6";
 // Pinned exactly: the app hard-codes the same version, and an unpinned runtime
 // could change decode behaviour under a cached model without anything here
 // noticing. Only these two files are ever fetched -- verified by watching the
@@ -16,7 +16,15 @@ const SHELL = ["./", "./index.html", "./manifest.webmanifest",
                // Focusmerge is a second page of the same app: same scope, same
                // manifest, reached from a shortcut. It shares the icons and needs
                // no runtime -- everything it does is in the file.
-               "./focusmerge.html"];
+               "./focusmerge.html",
+               // Glaremerge runs the desktop tool itself, so its Python comes along
+               "./glaremerge.html", "./piexif-1.1.3-py2.py3-none-any.whl",
+               "./py/checleaner.py", "./py/tools/focusmerge.py", "./py/tools/glaremerge.py"];
+// What glaremerge.html runs that Python on, 20 MB of it. Kept from its first use, not
+// fetched for everyone who installs the app, and in a cache of its own so that a new
+// VERSION doesn't download it again. The page names the same version.
+const PYODIDE = "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/";
+const PYTHON = "pyodide-v314.0.8";
 
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(VERSION).then(async (c) => {
@@ -33,7 +41,7 @@ self.addEventListener("install", (e) => {
 
 self.addEventListener("activate", (e) => {
   e.waitUntil(caches.keys()
-    .then(keys => Promise.all(keys.filter(k => k !== VERSION && k !== "shared").map(k => caches.delete(k))))
+    .then(keys => Promise.all(keys.filter(k => ![VERSION, PYTHON, "shared"].includes(k)).map(k => caches.delete(k))))
     .then(() => self.clients.claim()));
 });
 
@@ -62,10 +70,11 @@ self.addEventListener("fetch", (e) => {
   // The pinned runtime is cross-origin, so it has to be served from the cache
   // explicitly -- the same-origin guard below would hand it to the network and
   // the app would silently stop working offline.
-  if (req.url.startsWith(ORT)) {
+  const kept = req.url.startsWith(ORT) ? VERSION : req.url.startsWith(PYODIDE) ? PYTHON : null;
+  if (kept) {
     e.respondWith(caches.match(req).then(r => r || fetch(req).then(resp => {
       const copy = resp.clone();
-      caches.open(VERSION).then(c => c.put(req, copy)).catch(() => {});
+      if (resp.ok) caches.open(kept).then(c => c.put(req, copy)).catch(() => {});
       return resp;
     })));
     return;
@@ -73,17 +82,27 @@ self.addEventListener("fetch", (e) => {
   if (url.origin !== self.location.origin) return;
 
   /* Navigations network-first (an online visit picks up a new deploy), cache
-     offline -- keyed by *which* page, which matters now that two live under this
+     offline -- keyed by *which* page, which matters now that several live under this
      worker. Keying every navigation to "./" meant an online visit to focusmerge
      overwrote the cached Checleaner shell with it, and an offline visit to
      focusmerge served Checleaner. Both silently: the app opens, it is simply the
      wrong one. */
   if (req.mode === "navigate") {
-    const page = url.pathname.endsWith("/focusmerge.html") ? "./focusmerge.html" : "./";
+    const page = ["./focusmerge.html", "./glaremerge.html"]
+      .find(p => url.pathname.endsWith(p.slice(1))) || "./";
     e.respondWith(fetch(req)
       .then(r => { const c = r.clone(); caches.open(VERSION).then(k => k.put(page, c)).catch(() => {}); return r; })
       .catch(() => caches.match(page, { ignoreSearch: true })
         .then(r => r || (page === "./" ? caches.match("./index.html") : undefined))));
+    return;
+  }
+
+  // The Python is as much a part of its page as the script in it: network-first too, or
+  // a deploy would leave a new page running the old tool.
+  if (url.pathname.endsWith(".py")) {
+    e.respondWith(fetch(req)
+      .then(r => { const c = r.clone(); if (r.ok) caches.open(VERSION).then(k => k.put(req, c)).catch(() => {}); return r; })
+      .catch(() => caches.match(req)));
     return;
   }
 

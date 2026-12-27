@@ -64,6 +64,11 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 PAGE = REPO / "checleaner.html"
 
 
+class _Quiet(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+
 @contextlib.contextmanager
 def hosted_site():
     """Serve the app the way GitHub Pages does, and yield its URL.
@@ -72,15 +77,21 @@ def hosted_site():
     so content reorientation is off there by design and a sweep over the local
     file can't see it at all. This assembles the same `_site` layout the Pages
     workflow builds -- checleaner.html as index.html alongside everything in
-    web/ -- so what gets driven is what gets deployed, and the app's `./`
-    relative paths resolve exactly as they will in production.
+    web/, the other two pages, and the Python that glaremerge.html runs -- so what
+    gets driven is what gets deployed, and the app's `./` relative paths resolve
+    exactly as they will in production.
     """
     site = tempfile.mkdtemp(prefix="checleaner-site-")
     shutil.copy(PAGE, os.path.join(site, "index.html"))
     for f in (REPO / "web").iterdir():
         if f.is_file():
             shutil.copy(f, site)
-    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=site)
+    for name in ("focusmerge.html", "glaremerge.html"):
+        shutil.copy(REPO / name, site)
+    os.makedirs(os.path.join(site, "py", "tools"))
+    for name in ("checleaner.py", "tools/focusmerge.py", "tools/glaremerge.py"):
+        shutil.copy(REPO / name, os.path.join(site, "py", name))
+    handler = functools.partial(_Quiet, directory=site)
     httpd = socketserver.TCPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     try:

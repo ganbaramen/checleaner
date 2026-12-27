@@ -20,6 +20,13 @@
       "description": "Combine several shots of the same prints into one that is in focus everywhere.",
       "url": "./focusmerge.html",
       "icons": [{ "src": "icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Glaremerge",
+      "short_name": "Glaremerge",
+      "description": "Combine shots from different angles into one with no reflections.",
+      "url": "./glaremerge.html",
+      "icons": [{ "src": "icon-192.png", "sizes": "192x192", "type": "image/png" }]
     }
   ],
   "share_target": {

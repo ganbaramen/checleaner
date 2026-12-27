@@ -31,6 +31,7 @@ checleaner/
   checleaner.py          batch CLI (desktop) — the reference implementation
   checleaner.html        single-file phone app, same pipeline ported to JS
   focusmerge.html        the merge tool as a phone page, published alongside it
+  glaremerge.html        tools/glaremerge.py on the phone, likewise
   tools/focusmerge.py    merge several shots of one unmoved layout, keeping the
                            sharp parts of each — run by hand, before a run
   tools/glaremerge.py    merge several shots from different angles into one that is
@@ -58,7 +59,8 @@ frame that is in focus everywhere; feed that to checleaner as an ordinary photo.
 
 When the trouble is reflections, take three or four shots from different angles and
 use `tools/glaremerge.py *.jpg -o merged.jpg`. It keeps the clean view of each spot
-and straightens the perspective.
+and straightens the perspective. `glaremerge.html` does it on the phone, by running that
+same file in the browser.
 
 See `docs/PIPELINE.md` for the algorithm and `docs/HISTORY.md` for every
 batch processed so far, with the measurements each one came out at.

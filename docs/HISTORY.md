@@ -2301,6 +2301,27 @@ The merges already adopted were not redone.
   come within a tile of the "moved" warning, so photos stay at 2048.
 - The first fast version called a still print moved (`152242224`): see `REFIT_PX`.
 
+## 2026-12-27 — Glaremerge on the phone
+
+`glaremerge.html` runs the desktop tool in the browser (`docs/PIPELINE.md` § On the phone:
+`glaremerge.html`). Against the desktop, on this Mac's Chromium:
+
+| | time | mean difference | brightness | visibly different, once blurred |
+|---|---|---|---|---|
+| `20261226_set1` (3 shots) | 43 s | 1.22 | −0.03 | 0.01% |
+| `20261226_set2` (3 shots) | 53 s | 1.92 | −0.02 | 0.23% |
+| `20261226_set3` (4 shots) | 58 s | 1.24 | +0.07 | 0.03% |
+
+The three ran side by side; set1 alone takes 40 s. Differences are in levels of 255. The two
+worst spots of each were looked at: the one that shows is the grey notch already on a left
+border in set2, about as long but a little further down the border and slightly darker.
+
+The first version took 55 s for set1. 31 of those went on dilating and eroding by discs,
+which as boxes give the same bytes; the desktop went from 4.9 s to 4.0 as well, with all
+three sets byte for byte what they were.
+
+Not yet tried on a real phone, so its time and whether four shots fit are unknown.
+
 ## Known unfixable, so nobody re-litigates them
 
 - **Blown white references.** Where the paper is already clipped in the original

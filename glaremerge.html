@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#14110f">
+<!-- A page of the Checleaner app, with the app's manifest: see focusmerge.html for why
+     it does not have one of its own. -->
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Glaremerge">
+<title>Glaremerge</title>
+<style>
+  :root{
+    --bg:#14110f; --card:#1e1a17; --line:#332c27; --ink:#f2ece6;
+    --dim:#a1948a; --accent:#e8b17a; --warn:#e0a33c; --ok:#7fc99a;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0;background:var(--bg);color:var(--ink);
+    font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+    -webkit-text-size-adjust:100%}
+  body{padding:20px 16px calc(28px + env(safe-area-inset-bottom));max-width:640px;margin:0 auto}
+  h1{font-size:20px;margin:0 0 2px;letter-spacing:-.01em}
+  .sub{color:var(--dim);font-size:13px;margin:0 0 20px}
+  button{font:inherit;font-weight:600;border:0;border-radius:14px;padding:16px 20px;width:100%;
+    background:var(--accent);color:#241a10;cursor:pointer;-webkit-tap-highlight-color:transparent}
+  button:disabled{opacity:.4}
+  .row{display:flex;gap:10px;margin-top:10px}
+  .row button{margin:0}
+  label.file{display:block}
+  label.file input{display:none}
+  label.file span{display:block;text-align:center;font-weight:600;border-radius:14px;padding:16px 20px;
+    background:var(--accent);color:#241a10}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:14px;margin-top:16px}
+  .stage{margin-top:18px;display:none}
+  .stage.on{display:block}
+  img{width:100%;height:auto;display:block;border-radius:10px;background:#000}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .pair figcaption{font-size:11px;color:var(--dim);text-align:center;margin-top:6px;
+    text-transform:uppercase;letter-spacing:.08em}
+  figure{margin:0}
+  .status{color:var(--dim);font-size:14px;min-height:22px;margin-top:14px}
+  .flag{display:flex;gap:8px;align-items:flex-start;font-size:14px;margin-top:8px;color:var(--warn)}
+  .flag.ok{color:var(--ok)}
+  .flag b{flex:0 0 auto}
+  table{width:100%;border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums}
+  td{padding:4px 0;border-bottom:1px solid var(--line);color:var(--dim)}
+  td:last-child{text-align:right;color:var(--ink)}
+  tr:last-child td{border-bottom:0}
+  .frame{font-size:13px;padding:6px 0;border-bottom:1px solid var(--line);color:var(--dim)}
+  .frame:last-child{border-bottom:0}
+  .frame b{color:var(--ink);font-weight:600}
+  .frame.bad b{color:var(--warn)}
+  .hint{color:var(--dim);font-size:12px;margin-top:10px;line-height:1.45}
+  a{color:var(--accent)}
+  input:disabled+span{opacity:.4}
+  [hidden]{display:none!important}
+</style>
+
+</head>
+<body>
+
+<h1>Glaremerge</h1>
+<p class="sub">Combines shots of the same, unmoved prints taken from different angles into
+one that is straight-on and free of reflections. Run it before Checleaner.</p>
+
+<label class="file">
+  <input type="file" id="pick" accept="image/*" multiple>
+  <span>Choose three or four shots</span>
+</label>
+
+<div class="status" id="status" role="status"></div>
+
+<div class="stage" id="stage">
+  <div class="pair" id="pair">
+    <figure><img id="before" alt="The shot that set the framing"><figcaption>best single shot</figcaption></figure>
+    <figure><img id="after" alt="The merged photo"><figcaption>merged</figcaption></figure>
+  </div>
+  <div id="flags"></div>
+  <div class="card" id="frames"></div>
+  <div class="row"><button id="save">Save</button></div>
+  <p class="hint">Save writes a JPEG with the capture date of the shot that set the framing.
+  Feed that file to <a href="./index.html">Checleaner</a> as an ordinary photo.</p>
+</div>
+
+<p class="hint">Keep the prints still and move the phone, so the reflections land somewhere
+else each time. A merge takes a minute or more, with this page kept open. The first one
+also downloads about 20 MB, which is kept for next time, offline too.</p>
+<p class="hint">Is the trouble focus, not reflections? Use <a href="./focusmerge.html">Focusmerge</a>.</p>
+
+<script>
+"use strict";
+/* Glaremerge on the phone. Unlike the other two pages this is not a port: it runs
+   tools/glaremerge.py itself, in Pyodide (Python, numpy and OpenCV built for the
+   browser). The tool rests on SIFT, dense optical flow and a line detector, none of
+   which a page can reasonably rewrite, and on some sixty constants that would all have
+   to be calibrated a second time. So there is nothing here to keep in step: change the
+   tool and this page changes with it. The price is a 20 MB download, once, and one
+   processor core, as Python in a browser has no threads.
+
+   What is here is only what the command line does for the tool on a desktop: hand it
+   the files, and say in the page's words what it found. */
+
+// Pinned exactly, and also named in web/sw.js, which keeps it for offline use.
+const PYODIDE = "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/";
+
+/* Total megapixels a merge is given; past this the shots are scaled down together, and
+   the page says so. Four 12.5 Mpx shots come to 50 and need 1.9 GB at the peak, three
+   need 1.6. A browser gives Python 4 GB at the very most and a phone rather less. */
+const MAX_TOTAL_MPX = 52;
+const RETRY = 0.5;              // of the pixels, when that turned out to be too many
+
+const WORKER = `
+import { loadPyodide } from "${PYODIDE}pyodide.mjs";
+const say = text => postMessage({ say: text });
+onmessage = async ({ data }) => {
+  try {
+    say("Getting ready… (the first time downloads about 20 MB)");
+    const get = async f => {
+      const r = await fetch(data.base + f);
+      if (!r.ok) throw new Error("couldn't fetch " + f);
+      return r.text();
+    };
+    const [py, ...sources] = await Promise.all([
+      loadPyodide({ indexURL: "${PYODIDE}" }), ...data.sources.map(get)]);
+    // Loading reports a failed download by logging it and carrying on
+    const failed = [];
+    await py.loadPackage(["numpy", "opencv-python", data.base + data.piexif],
+                         { messageCallback() {}, errorCallback: m => failed.push(m) });
+    if (failed.length) throw new Error(failed[0]);
+    py.FS.mkdirTree("/app/tools");
+    data.sources.forEach((f, i) => py.FS.writeFile("/app/" + f.replace("py/", ""), sources[i]));
+    for (let i = 0; i < data.files.length; i++) {
+      say("Reading photo " + (i + 1) + " of " + data.files.length + "…");
+      py.FS.writeFile("/shot" + i, new Uint8Array(await data.files[i].arrayBuffer()));
+    }
+    py.registerJsModule("page", { say });
+    py.globals.set("names", py.toPy(data.files.map(f => f.name)));
+    py.globals.set("budget", data.mpx * 1e6);
+    const res = JSON.parse(await py.runPythonAsync(data.python));
+    const jpeg = res.size ? py.FS.readFile("/out.jpg") : null;
+    postMessage({ res, jpeg });
+  } catch (err) {
+    postMessage({ error: String(err.message || err) });
+  }
+};`;
+
+const SOURCES = ["py/checleaner.py", "py/tools/focusmerge.py", "py/tools/glaremerge.py"];
+const PIEXIF = "piexif-1.1.3-py2.py3-none-any.whl";
+
+const PYTHON = `
+import concurrent.futures, dataclasses, json, sys, types
+
+class OneByOne:
+    """A thread pool for a place with no threads: does the work as it is asked for."""
+    def __init__(self, *args, **kw): pass
+    def __enter__(self): return self
+    def __exit__(self, *exc): pass
+    def map(self, fn, *work): return [fn(*w) for w in zip(*work)]
+    def submit(self, fn, *args, **kw):
+        done = fn(*args, **kw)
+        return types.SimpleNamespace(result=lambda: done)
+concurrent.futures.ThreadPoolExecutor = OneByOne
+
+# checleaner.py is wanted for three small functions, and these only for its other jobs
+for name in ("PIL", "PIL.Image", "scipy", "scipy.ndimage"):
+    sys.modules[name] = types.ModuleType(name)
+sys.modules["PIL"].Image = sys.modules["PIL.Image"]
+sys.modules["scipy.ndimage"].uniform_filter = None
+
+sys.path.insert(0, "/app")
+import cv2
+from checleaner import _copy_exif
+from tools import glaremerge
+from page import say
+
+def main():
+    paths = [f"/shot{i}" for i in range(len(names))]
+    shots = [cv2.imread(p) for p in paths]
+    unread = [n for n, s in zip(names, shots) if s is None]
+    if unread:
+        return dict(unread=unread)
+    scale = min(1, (budget / sum(s.shape[0] * s.shape[1] for s in shots)) ** 0.5)
+    if scale < 1:
+        shots = [cv2.resize(s, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+                 for s in shots]
+    f35s = [glaremerge.focal_35mm(p) for p in paths]
+    out, reports, stats = glaremerge.merge(shots, list(names), f35s,
+                                           tell=lambda step: say(step.capitalize() + "…"))
+    ref = next(i for i, r in enumerate(reports) if r.reference)
+    res = dict(reports=[dataclasses.asdict(r) for r in reports], stats=stats, ref=ref,
+               scale=scale, focal=f35s[ref])
+    if sum(not r.failed for r in reports) > 1:
+        cv2.imwrite("/out.jpg", out, [cv2.IMWRITE_JPEG_QUALITY, 96])
+        _copy_exif(paths[ref], "/out.jpg", out.shape[1], out.shape[0])
+        res["size"] = [out.shape[1], out.shape[0]]
+    return res
+
+json.dumps(main(), default=float)
+`;
+
+const $ = id => document.getElementById(id);
+const setStatus = t => { $("status").textContent = t; };
+const pct = v => Math.round(v * 100) + "%";
+
+let lastMerge = null;                      // read by tools/webglare.py
+let result = null, resultName = "";
+
+/* One worker per merge. Python never gives memory back, so ending it is the only way
+   to return a gigabyte and a half to the phone. */
+function mergeOnce(files, mpx) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(new Blob([WORKER], { type: "text/javascript" }));
+    const worker = new Worker(url, { type: "module" });
+    const end = (settle, value) => { worker.terminate(); URL.revokeObjectURL(url); settle(value); };
+    worker.onmessage = ({ data }) => {
+      if (data.say) setStatus(data.say);
+      else if (data.error) end(reject, new Error(data.error));
+      else end(resolve, data);
+    };
+    worker.onerror = e => end(reject, new Error(e.message || "couldn't download what it runs on"));
+    worker.postMessage({ files, mpx, python: PYTHON, sources: SOURCES, piexif: PIEXIF,
+                         base: new URL("./", location.href).href });
+  });
+}
+
+/* A phone short of memory closes the page without a word, and there is nothing to
+   catch. So a note is left for as long as a merge is under way and on screen; finding
+   it on the next visit means that happened, and from then on shots are made smaller.
+   Not while hidden: phones close hidden pages for reasons of their own. */
+const NOTE = "glaremerge-under-way", LIMIT = "glaremerge-mpx";
+let underWay = 0;
+function note() {
+  try {
+    if (underWay && !document.hidden) localStorage.setItem(NOTE, underWay);
+    else localStorage.removeItem(NOTE);
+  } catch { /* storage switched off: go without */ }
+}
+document.addEventListener("visibilitychange", note);
+addEventListener("pagehide", () => { underWay = 0; note(); });
+function limit() {
+  try { return Math.min(MAX_TOTAL_MPX, +localStorage.getItem(LIMIT) || MAX_TOTAL_MPX); }
+  catch { return MAX_TOTAL_MPX; }
+}
+try {
+  const died = +localStorage.getItem(NOTE);
+  if (died) {
+    localStorage.setItem(LIMIT, died * RETRY);
+    localStorage.removeItem(NOTE);
+    setStatus("The last merge ran out of memory, so the next one will use smaller copies.");
+  }
+} catch { /* as above */ }
+
+const outOfMemory = err =>
+  /memory|allocat|out of bounds|RangeError|bad_alloc|unreachable/i.test(err.message);
+
+async function merge(files) {
+  let mpx = limit();
+  for (;;) {
+    underWay = mpx; note();
+    try {
+      return await mergeOnce(files, mpx);
+    } catch (err) {
+      if (!outOfMemory(err) || mpx < MAX_TOTAL_MPX / 5) throw err;
+      mpx *= RETRY;
+    } finally {
+      underWay = 0; note();
+    }
+  }
+}
+
+function line(text, cls = "frame") {
+  const d = document.createElement("div");
+  d.className = cls;
+  d.textContent = text;
+  return d;
+}
+
+function report(res) {
+  const { reports, stats, ref } = res;
+  $("frames").replaceChildren(...reports.map(r => line(
+    r.failed ? `${r.name}: left out, it doesn't line up with the others`
+             : `${r.name}: ${pct(r.share)} of the result; reflections on ${pct(r.glare)} of the shot`
+               + (r.reference ? "; set the framing" : ""),
+    r.failed || r.moved ? "frame bad" : "frame")));
+  const flags = [];
+  if (reports.some(r => r.moved && !r.failed))
+    flags.push("Something doesn't line up between the shots. Was a print nudged? Check for ghosting.");
+  if (stats.stuck > 0.0005)
+    flags.push("Some of it is blown out in every shot, so no clean view was there to take. Another angle would fix it.");
+  if (stats.one_shot > 0.02)
+    flags.push(`${pct(stats.one_shot)} of it is in only one shot, where a reflection can't be told apart.`);
+  if (!reports[ref].straightened)
+    flags.push("Too few card edges to straighten by, so the perspective is as shot.");
+  else if (!res.focal)
+    flags.push("The photo doesn't say how far it was zoomed, so proportions may be slightly off.");
+  if (res.scale < 1)
+    flags.push(`Shots were scaled to ${pct(res.scale)} to fit in memory.`);
+  $("flags").replaceChildren(...flags.map(f => line(f, "flag")));
+}
+
+function show(img, blob) {
+  if (img.src) URL.revokeObjectURL(img.src);
+  img.src = URL.createObjectURL(blob);
+}
+
+async function runFiles(files) {
+  // A merge kept among its shots would win: it is the straightest and has no glare,
+  // old mistakes included
+  files = files.filter(f => !/\.merge\b/i.test(f.name));
+  if (files.length < 2) { setStatus("Pick at least two shots of the same prints."); return; }
+  $("stage").classList.remove("on");
+  $("pick").disabled = true;
+  lastMerge = result = null;
+  // or the screen goes dark partway, and the phone stops the work with it
+  const awake = await navigator.wakeLock?.request("screen").catch(() => null);
+  try {
+    const { res, jpeg } = await merge(files);
+    lastMerge = res;
+    if (res.unread) { setStatus(`Couldn't read ${res.unread.join(", ")}.`); return; }
+    report(res);
+    $("pair").hidden = $("save").hidden = !jpeg;
+    $("stage").classList.add("on");
+    if (!jpeg) { setStatus("Nothing lined up, so there is nothing to merge. Are these all the same prints?"); return; }
+    result = new Blob([jpeg], { type: "image/jpeg" });
+    resultName = files[res.ref].name.replace(/(\.MP)?\.[^.]+$/i, "") + ".MERGE.jpg";
+    show($("before"), files[res.ref]);
+    show($("after"), result);
+    setStatus(`Done: ${res.size[0]} × ${res.size[1]}`);
+  } catch (err) {
+    console.error(err);
+    setStatus(outOfMemory(err) ? "This phone ran out of memory. Try fewer shots."
+      : navigator.onLine ? "Something went wrong: " + err.message.trim().split("\n").pop()
+      : "The first merge needs to be online, to download what it runs on.");
+  } finally {
+    awake?.release();
+    $("pick").disabled = false;
+  }
+}
+
+$("pick").addEventListener("change", async e => {
+  // by name, since the picker's order is arbitrary and near-ties for straightest go to
+  // the first shot given
+  const files = Array.from(e.target.files).sort((a, b) => a.name.localeCompare(b.name));
+  e.target.value = "";
+  if (files.length) await runFiles(files);
+});
+
+$("save").addEventListener("click", () => {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(result);
+  a.download = resultName;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  setStatus("Saved to Downloads as " + resultName);
+});
+
+if (location.protocol === "file:") {
+  setStatus("This page only works from the web: a local file can't load what it runs on.");
+  $("pick").disabled = true;
+} else if ("serviceWorker" in navigator)
+  navigator.serviceWorker.register("sw.js").catch(() => {});
+</script>
+</body>
+</html>
