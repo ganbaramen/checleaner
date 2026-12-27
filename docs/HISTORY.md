@@ -2322,6 +2322,23 @@ three sets byte for byte what they were.
 
 Not yet tried on a real phone, so its time and whether four shots fit are unknown.
 
+## 2026-12-27 — Glaremerge on the phone, five times faster
+
+Seconds from picking the photos to the finished merge, on this Mac's Chromium, one set at
+a time and with the page already open a few seconds:
+
+| | before | after | mean difference from the desktop's old output | visibly different, once blurred |
+|---|---|---|---|---|
+| `20261226_set1` (3 shots) | 37.4 | 6.6–6.9 | 1.22 | 0.01% |
+| `20261226_set2` (3 shots) | 45.0 | 8.8 | 2.03 | 0.24% |
+| `20261226_set3` (4 shots) | not timed alone | 9.0–10.1 | 1.32 | 0.03% |
+
+An OpenCV built for speed was worth 2.3x, three workers and less repeated work the rest.
+Ten times was the aim; the steps left are many and small. The two worst spots of each set
+were looked at and nothing shows. On the desktop, the time was within the noise of 4 s.
+
+Still not tried on a real phone.
+
 ## Known unfixable, so nobody re-litigates them
 
 - **Blown white references.** Where the paper is already clipped in the original

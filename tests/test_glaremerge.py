@@ -308,7 +308,7 @@ def test_wood_enclosed_by_prints_is_desk_and_a_dark_picture_is_not():
     scene *= np.exp(0.3 * grain / grain.std())[..., None]
     scene[:, -80:] *= (backdrop / wood) ** 2        # past the edge of the desk
     scene[:60, :300] = scene[-60:, :300] = 0        # corners no shot covers
-    desk = gm._desk(scene.mean(-1) > 0.3, scene)
+    desk = gm._desk(scene.mean(-1) > 0.3, scene[::2, ::2])
     assert desk[:100].all() and not desk[160:190, 160:740].any()
     assert desk[gap][20:-20, 20:-20].all(), "the gap was taken for a picture"
     assert not desk[picture].any() and not desk[jacket].any(), "a picture was taken for desk"
@@ -332,7 +332,7 @@ def test_a_wide_floor_does_not_teach_it_that_black_is_wood():
     mess = np.dstack([cv2.GaussianBlur(rng.normal(0, 1, (700, 1000)).astype(np.float32), (0, 0), 25)
                       for _ in range(3)])
     scene[:, :1000] *= np.exp(0.9 * mess / mess.std())
-    desk = gm._desk(scene.mean(-1) > 0.3, scene)
+    desk = gm._desk(scene.mean(-1) > 0.3, scene[::2, ::2])
     assert desk[gap][20:-20, 20:-20].all(), "the gap was taken for a picture"
     assert not desk[picture].any(), "a black backdrop was taken for desk"
 
@@ -392,7 +392,7 @@ def test_a_print_in_dim_light_keeps_its_outline():
     scene *= np.linspace(0.35, 1, 900, dtype=np.float32)[:, None]
     pale = scene > gm.BARE * gm._paper_white(scene)
     assert not pale[:, :130].any() and not pale[:, 570:].any(), "wood was taken for paper"
-    desk = gm._desk(pale, np.dstack([scene] * 3) * np.float32([0.5, 0.8, 1.7]))
+    desk = gm._desk(pale, (np.dstack([scene] * 3) * np.float32([0.5, 0.8, 1.7]))[::2, ::2])
     assert not desk[110:330, 200:500].any(), "the picture in the dim corner was taken for desk"
 
 

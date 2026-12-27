@@ -38,8 +38,9 @@ jobs:
           mkdir -p _site/py/tools
           cp checleaner.py _site/py/
           cp tools/focusmerge.py tools/glaremerge.py _site/py/tools/
-          # piexif, MIT (hMatoba), the wheel from PyPI
-          cp web/piexif-1.1.3-py2.py3-none-any.whl _site/
+          # piexif, MIT (hMatoba), the wheel from PyPI; OpenCV, Apache 2, from
+          # tools/build_opencv.sh
+          cp web/*.whl _site/
           cp web/manifest.webmanifest web/sw.js _site/
           cp web/icon-192.png web/icon-512.png web/apple-touch-icon.png _site/
           # YuNet, MIT (Shiqi Yu), byte-identical to the model checleaner.py uses

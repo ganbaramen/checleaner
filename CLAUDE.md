@@ -29,6 +29,7 @@ checleaner/
                            straight-on with no reflections — same idea, by hand
   tools/webfocus.py      the same, for focusmerge.html — drives the page under Playwright
   tools/webglare.py      the same, for glaremerge.html; --desktop measures it against the tool
+  tools/build_opencv.sh  builds web/opencv_python-*.whl; only for a new Pyodide
   tests/_harness.py      the skip and standalone runner the suites share
   tests/test_pipeline.py regression tests for checleaner.py
   tests/test_web.py      the same, for checleaner.html — drives the page under Playwright
@@ -39,6 +40,7 @@ checleaner/
   web/                   PWA assets (manifest, service worker, icons) for the hosted app
   web/face_detection_yunet_2023mar.onnx  the face model, MIT, identical to checleaner.py's
   web/piexif-1.1.3-py2.py3-none-any.whl  EXIF for glaremerge.html, MIT, the wheel from PyPI
+  web/opencv_python-4.11.0.86-*.whl  OpenCV for glaremerge.html, Apache 2, fast and small
   .github/workflows/pages.yml  publishes the phone pages to GitHub Pages over HTTPS
   chekis/                source photos, gitignored — never committed
     main/                 most photos land here
@@ -174,11 +176,16 @@ straightens the perspective. `docs/PIPELINE.md` § Removing reflections.
 
 - A change to the tool is a change to the page, live on the next push. Run
   `tests/test_webglare.py` too: OpenCV is older there (4.11), and there are no threads.
+- **It runs in three workers at once, each going through all of `merge()`.** Work per shot
+  goes through `_each`, work per row through `_by_rows`; what is outside them must come out
+  the same in every worker, and `_each`'s function must return what it made, as a side
+  effect happens in one worker only.
 - **Nothing `glaremerge.py` imports may need more than numpy and OpenCV.** Whatever else
   `checleaner.py` imports at the top is stubbed out in the page.
-- Memory is its limit (1.9 GB for four shots), so watch what a change does to the peak.
+- Memory is its limit (2.8 GB for four shots), so watch what a change does to the peak.
 - It only works over http, so drive it with `tools/webglare.py`, not from `file://`.
-- The Pyodide version is pinned in the page and in `web/sw.js`. Change both.
+- The Pyodide version is pinned in the page and in `web/sw.js`. Change both, and rebuild
+  OpenCV for it (`tools/build_opencv.sh`).
 
 `focusmerge.html` is the same job as focusmerge on the phone:
 

@@ -36,7 +36,8 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from checleaner import to_srgb, _copy_exif
 from tools.focusmerge import (
-    align, register, resample, find_features, Reference, FrameReport, WRITABLE,
+    align, register, resample, find_features, look_through,
+    covered, _homography, Reference, FrameReport, WRITABLE, srgb8,
     map_nodes, sample_at, MAP_PAD, COARSE, FRAMES_AT_ONCE, DETAIL_REACH,
     linear_table, to_srgb8, shrink, shrink_linear, enlarge, enlarge_rows,
     _tile_shifts, _in_strips)
@@ -49,6 +50,10 @@ from tools.focusmerge import (
 # frame's working maps at 12 MP swaps a laptop to a crawl. Pixel sizes below are
 # at this scale.
 ANALYSIS = 2000
+# Half of focusmerge's: these shots are all in focus somewhere, and the flow has the last
+# word. It finds as many matches to within a tenth (1270 for 1412, 675 for 668), in a
+# quarter of the time and memory.
+MATCH_SIZE = 1024
 
 # Straightening.
 DEFAULT_F35 = 24.0          # no EXIF focal length: a phone's main lens
@@ -150,8 +155,67 @@ class ShotReport:
 _SHOTS = ThreadPoolExecutor(FRAMES_AT_ONCE)
 
 
-def _each(fn, *shots) -> list:
-    return list(_SHOTS.map(fn, *shots))
+# Set where there are no threads: the phone page runs the whole merge in several workers
+# at once, each with a memory of its own. They go through the same steps on the same
+# numbers, so nothing needs handing out; each does its share of a step and they swap
+# results. Needs `size`, `rank` and `swap(parts)`, which gives part i to worker i and
+# returns what each of them gave this one.
+TEAM = None
+
+
+def _mine(fn, who, *work) -> list:
+    """fn over the shots, each on the worker that has it: `who` is their numbers. None
+    for the others' results, which stay where they are."""
+    if TEAM is None:
+        return list(_SHOTS.map(fn, *work))
+    return [fn(*w) if i % TEAM.size == TEAM.rank else None for i, *w in zip(who, *work)]
+
+
+def _each(fn, who, *work) -> list:
+    """The same, with everyone given every result."""
+    out = _mine(fn, who, *work)
+    if TEAM is None:
+        return out
+    got = TEAM.swap([[o for o, i in zip(out, who) if i % TEAM.size == TEAM.rank]] * TEAM.size)
+    got = [iter(g) for g in got]
+    return [next(got[i % TEAM.size]) for i in who]
+
+
+def _blocks(height: int) -> list:
+    """The rows each worker answers for: whole strips, about as many each."""
+    size = TEAM.size if TEAM else 1
+    cuts = [min(round(height * i / size / 120) * 120, height) for i in range(size)] + [height]
+    return [slice(a, b) for a, b in zip(cuts, cuts[1:])]
+
+
+def _each_rows(fn, who, height: int, *work) -> tuple:
+    """_each() where fn gives maps `height` rows tall and a worker only needs its own rows
+    of them: (first of those rows, a stack of the shots' maps for each thing fn gives)."""
+    out = _mine(fn, who, *work)
+    if TEAM is None:
+        return 0, [np.stack(m) for m in zip(*out)]
+    blocks = _blocks(height)
+    got = TEAM.swap([[tuple(m[b] for m in o) for o, i in zip(out, who)
+                      if i % TEAM.size == TEAM.rank] for b in blocks])
+    got = [iter(g) for g in got]
+    return (blocks[TEAM.rank].start,
+            [np.stack(m) for m in zip(*[next(got[i % TEAM.size]) for i in who])])
+
+
+def _by_rows(fn, height: int, *outs) -> None:
+    """_in_strips(), shared out. `fn` fills rows of the arrays `outs`, whose rows are the
+    last axis but one, or the first of three if the last is a colour."""
+    if TEAM is None:
+        return _in_strips(fn, height)
+    blocks = _blocks(height)
+    b = blocks[TEAM.rank]
+    _in_strips(lambda s: fn(slice(s.start + b.start, s.stop + b.start)), b.stop - b.start)
+
+    def rows(out, s):
+        return out[s] if out.shape[0] == height else out[:, s]
+    for d, got in zip(blocks, TEAM.swap([[rows(o, b) for o in outs]] * TEAM.size)):
+        for o, x in zip(outs, got):
+            rows(o, d)[:] = x
 
 
 def _blur(x, sigma):
@@ -326,22 +390,29 @@ def straighten(img: np.ndarray, f35: float = None):
     return K @ R @ Ki, float(np.degrees(np.arccos(np.clip(R[2, 2], -1, 1)))), level
 
 
-def _apply_level(img, H):
-    """Warp by H onto a canvas that holds the whole result: (image, valid, the warp)."""
-    h, w = img.shape[:2]
+def _level_canvas(shape, H):
+    """H moved onto a canvas that holds the whole result: (the warp, canvas width and height)."""
+    h, w = shape[:2]
     if H is None:
-        return img, np.ones((h, w), bool), np.eye(3)
+        return np.eye(3), (w, h)
     c = cv2.perspectiveTransform(np.float32([[[0, 0], [w, 0], [w, h], [0, h]]]), H)[0]
     lo = c.min(0)
     size = tuple(int(x) for x in np.ceil(c.max(0) - lo))
-    H = np.array([[1, 0, -lo[0]], [0, 1, -lo[1]], [0, 0, 1]]) @ H
+    return np.array([[1, 0, -lo[0]], [0, 1, -lo[1]], [0, 0, 1]]) @ H, size
+
+
+def _apply_level(img, H):
+    """Warp by H onto that canvas: (image, valid, the warp)."""
+    if H is None:
+        return img, np.ones(img.shape[:2], bool), np.eye(3)
+    H, size = _level_canvas(img.shape, H)
     out = cv2.warpPerspective(img, H, size, flags=cv2.INTER_CUBIC)
-    return out, cv2.warpPerspective(np.ones((h, w), np.uint8), H, size) > 0, H
+    return out, covered(H, img.shape, size[::-1]), H
 
 
 # ------------------------------------------------------------------- the merge
 
-def _excess(Y, V, tol, ink=None):
+def _excess(Y, V, tol, ink=None, who=None, px=1):
     """How far each shot sits from the clean view of each spot, in units of the
     tolerance: past 1 it is a reflection. Also returns that clean view.
 
@@ -359,14 +430,22 @@ def _excess(Y, V, tol, ink=None):
     shots outvoted the sharp one stroke by stroke. Defocus moves light around
     without adding any, so at REGION scale it vanishes. Only a strong excess is
     taken at face value up close, which is what keeps thin streaks.
+
+    `px` is how many times smaller than the usual copy this one is.
     """
+    def odd(size):
+        return size // px | 1
     n, h = len(Y), Y.shape[1]
+    who = who or range(n)
 
     def widen(y, v):
-        out = _blur(y * v, REGION) / np.maximum(_blur(v.astype(np.float32), REGION), 1e-3)
+        out = (_blur(y * v, REGION / px)
+               / np.maximum(_blur(v.astype(np.float32), REGION / px), 1e-3))
         out[~v] = np.inf
         return out
-    wide = np.stack(_each(widen, Y, V))
+    # Things are dropped as soon as they are done with all through here and merge(). On the
+    # phone every worker holds its own, and three of them have to fit.
+    wide = np.stack(_each(widen, who, Y, V))
     dark = np.zeros_like(Y)
     voters = V.copy()
     if n > 2:
@@ -381,9 +460,9 @@ def _excess(Y, V, tol, ink=None):
             first, second, third = (np.where(ok, r, 0) for r in (first, second, third))
             agree[s] = ok & (second < BLOWN) & (third - second < GLARE_FLOOR + GLARE_TOL * second)
             gap[s] = (second - first) / (GLARE_FLOOR + tol * second)
-        _in_strips(rank, h)
+        _by_rows(rank, h, order, gap, agree)
         # Two streaks that cross in brightness match too, along a thin line
-        agree = _open(agree, AGREE_MIN) > 0
+        agree = _open(agree, odd(AGREE_MIN)) > 0
         np.put_along_axis(dark, order[:1].astype(np.intp), np.where(agree, gap, 0)[None], 0)
 
         # It loses its vote out to the rim of the patch as well. There it falls
@@ -392,8 +471,10 @@ def _excess(Y, V, tol, ink=None):
         def unseat(d, v):
             d = d >= 1
             if d.any():
-                v &= ~((_dilate(d.astype(np.uint8), AGREE_RIM) > 0) & agree)
-        _each(unseat, dark, voters)
+                return v & ~((_dilate(d.astype(np.uint8), odd(AGREE_RIM)) > 0) & agree)
+            return v
+        voters = np.stack(_each(unseat, who, dark, voters))
+        del order, gap, agree
 
     def darkest(x):
         out = np.empty(x.shape[1:], np.float32)
@@ -411,12 +492,13 @@ def _excess(Y, V, tol, ink=None):
     # that really was, with its crack filled in by glare, won the spot. Not where
     # there is `ink`, which is as thin and dark, and which glare does wash out.
     def grow(y):
-        y = _blur(y, 2)
+        y = _blur(y, 2 / px)
         shut = y if ink is None else np.where(
-            ink, y, _close(y, CRACK))
-        return y, _dilate(shut, EDGE_SLACK)
-    lo, grown = map(np.stack, zip(*_each(grow, Y)))
+            ink, y, _close(y, odd(CRACK)))
+        return y, _dilate(shut, odd(EDGE_SLACK))
+    lo, grown = map(np.stack, zip(*_each(grow, who, Y)))
     base, base_wide = darkest(grown), darkest(wide)
+    del grown
     E = np.empty_like(Y)
 
     def score(s):
@@ -425,7 +507,7 @@ def _excess(Y, V, tol, ink=None):
                / (GLARE_FLOOR + tol * base_wide[s]))
         bright = np.where(near > STRONG, near, np.minimum(near, far))
         E[:, s] = np.maximum(bright, dark[:, s]) * V[:, s]
-    _in_strips(score, h)
+    _by_rows(score, h, E)
     return E, base
 
 
@@ -442,7 +524,7 @@ def _typical(x, V):
         mid = [np.take_along_axis(got, np.broadcast_to(i, got.shape[1:])[None], 0)[0]
                for i in (np.maximum(n - 1, 0) // 2, np.minimum(n // 2, len(got) - 1))]
         out[s] = np.where(n > 0, (mid[0] + mid[1]) / 2, 0)
-    _in_strips(strip, x.shape[1])
+    _by_rows(strip, x.shape[1], out)
     return out
 
 
@@ -481,8 +563,14 @@ def _halo(E):
 def _desk(pale, colour):
     """1 on the desk, 0 on the prints: whatever paper doesn't enclose, plus any gap
     it does enclose that is the colour of the wood outside. By shape alone a gap
-    with prints all round it is a picture, and it was blotched for being one."""
-    shut = _close(pale.astype(np.uint8), INK_MARGIN)
+    with prints all round it is a picture, and it was blotched for being one.
+
+    Worked out at half size, as `colour` already is: it is only ever used blurred."""
+    full = pale.shape
+    pale = shrink(pale.astype(np.uint8), 2, cv2.INTER_NEAREST)
+    clear = DESK_CLEAR // 2 | 1
+    gap_min = DESK_GAP_MIN // 4
+    shut = _close(pale, INK_MARGIN // 2 | 1)
     outer = cv2.findContours(shut, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]
     big = [c for c in outer if cv2.contourArea(c) > DESK_MIN_PRINT * pale.size]
     prints = cv2.drawContours(np.zeros(pale.shape, np.uint8), big, -1, 1, cv2.FILLED)
@@ -493,12 +581,12 @@ def _desk(pale, colour):
     # pixels blurred into black, stretch the spread until pictures pass too. Trimming
     # alone can't save a sample that is a third floor, so none is taken far from the
     # prints, which do lie on the desk.
-    c = cv2.log(np.maximum(_blur(colour, 6), 1e-4))
+    c = cv2.log(np.maximum(_blur(colour, 3), 1e-4))
     open_desk = desk & (colour.max(-1) > 0)
-    near = cv2.distanceTransform(1 - prints, cv2.DIST_L2, 5) < DESK_REACH
-    wood = c[near & (_erode(open_desk.astype(np.uint8), DESK_CLEAR, borderValue=1) > 0)]
-    if len(wood) < DESK_GAP_MIN:
-        return desk.astype(np.float32)
+    near = cv2.distanceTransform(1 - prints, cv2.DIST_L2, 5) < DESK_REACH / 2
+    wood = c[near & (_erode(open_desk.astype(np.uint8), clear, borderValue=1) > 0)]
+    if len(wood) < gap_min:
+        return enlarge(desk.astype(np.float32), 2, full)
     wood = wood[::len(wood) // DESK_SAMPLE + 1]
     keep = np.ones(len(wood), bool)
     for _ in range(DESK_TRIMS):
@@ -514,16 +602,16 @@ def _desk(pale, colour):
         like[s] = ((d @ inv) * d).sum(-1) < DESK_SIGMA ** 2
     _in_strips(strip, len(like))
     hole = prints & (1 - shut)
-    core = _erode(hole, DESK_CLEAR) > 0
+    core = _erode(hole, clear) > 0
     n, label = cv2.connectedComponents(hole)
     size = np.bincount(label[core], minlength=n)
     match = np.bincount(label[core & like], minlength=n)
-    gap = (size > DESK_GAP_MIN) & (match > DESK_ALIKE * size)
+    gap = (size > gap_min) & (match > DESK_ALIKE * size)
     gap[0] = False
-    return np.maximum(desk, gap[label]).astype(np.float32)
+    return enlarge(np.maximum(desk, gap[label]).astype(np.float32), 2, full)
 
 
-def _even_weights(E, V, desk):
+def _even_weights(E, V, desk, who):
     """Weights for the desk, which has to look even rather than be reflection-free.
 
     Wood carries a broad sheen that differs from shot to shot. Choosing the best
@@ -539,7 +627,7 @@ def _even_weights(E, V, desk):
         inside = np.ones(v.shape, np.float32) if v.all() else np.clip(
             cv2.distanceTransform(v.astype(np.uint8), cv2.DIST_L2, 5) / (2 * DESK_SMOOTH), 0, 1)
         return np.exp(-DESK_COST * sheen) * inside * inside * (3 - 2 * inside)
-    wt = _each(weigh, E, V)
+    wt = _each(weigh, who, E, V)
     wt = np.stack(wt)
     total = wt.sum(0)
     return wt / np.maximum(total, 1e-9), (total > 1e-6).astype(np.float32)
@@ -653,15 +741,20 @@ def merge(shots: list, names: list = None, f35s: list = None, ref: int = None,
     `stats` says what the merge could not vouch for: `one_shot`, the share of the
     output only one shot covers, where a reflection has nothing to be compared
     with; and `stuck`, the share blown out in every shot that covers it.
+
+    In a TEAM, each worker needs only its own shots and passes None for the rest, and the
+    first one alone gets the answer.
     """
     names = names or [f"shot {i}" for i in range(len(shots))]
     f35s = f35s or [None] * len(shots)
+    shots = list(shots)                # let go of as each is done with
     reports = [ShotReport(name=n) for n in names]
 
     tell("finding the prints")
-    looking = [_SHOTS.submit(find_features, s) for s in shots]
-    fits = _each(straighten, shots, f35s)
-    features = [f.result() for f in looking]
+    everyone = range(len(shots))
+    shapes = _each(np.shape, everyone, shots)
+    features = _each(lambda s: find_features(s, MATCH_SIZE), everyone, shots)
+    fits = _each(straighten, everyone, shots, f35s)
     for r, (H, r.tilt, r.level) in zip(reports, fits):
         r.straightened = H is not None
     if ref is None:
@@ -671,62 +764,79 @@ def merge(shots: list, names: list = None, f35s: list = None, ref: int = None,
                                            if t <= low + REF_TIE)
     reports[ref].reference = True
     tell("lining the shots up")
-    ref_img, ref_valid, L = _apply_level(shots[ref], fits[ref][0] if level else None)
+    others = [i for i in everyone if i != ref]
+    upright = fits[ref][0] if level else None
     at, desc = features[ref]
     if len(at):
-        at = cv2.perspectiveTransform(at[:, None], L)[:, 0]
+        at = cv2.perspectiveTransform(at[:, None], _level_canvas(shapes[ref], upright)[0])[:, 0]
+    # Asked before the reference is levelled, so that in a TEAM neither waits for the other
+    matched = dict(zip(others, _mine(lambda i: _homography((at, desc), features[i]),
+                                     others, others)))
+    ref_img, ref_valid, _ = _each(lambda s: _apply_level(s, upright), [ref], [shots[ref]])[0]
     target = Reference(ref_img, ref_valid, (at, desc))
     target.tone                        # worked out before the threads all ask for it
-    others = [i for i in range(len(shots)) if i != ref]
-    aligned = _each(lambda i: register(target, shots[i], names[i], features=features[i]), others)
+    maps = {ref: None}
 
-    # Shots are held as 8-bit pixels, the table that makes them linear, and the map
-    # they were resampled through. The linear frames would be four times the size.
-    idx, frames, valids, tables, maps = [ref], [ref_img], [ref_valid], [linear_table()], [None]
-    for i, (frame, valid, where, rep) in zip(others, aligned):
+    def line_up(i):
+        _, _, maps[i], rep = register(target, shots[i], names[i], features=features[i],
+                                      frame=False, matched=matched[i])
+        return rep
+    for i, rep in zip(others, _each(line_up, others, others)):
         reports[i].align, reports[i].failed = rep, rep.failed
-        if not rep.failed:
-            idx.append(i)
-            frames.append(frame)
-            valids.append(_inner(valid))
-            tables.append(linear_table(rep.gains))
-            maps.append(where)
-    del aligned
+
+    # The shots in use, reference first: `idx` has their numbers, and everything below is
+    # in that order. Each is held as 8-bit pixels, the table that makes them linear and the
+    # map to resample them through; linear frames would be four times the size.
+    idx = [ref] + [i for i in others if not reports[i].failed]
+    n = len(idx)
+    tables = [linear_table(reports[i].align.gains if i != ref else (1, 1, 1)) for i in idx]
     H, W = ref_img.shape[:2]
     k = _scale((H, W))
+    frames, valids, C = [None] * n, [None] * n, [None] * n
+    frames[0], valids[0] = ref_img, ref_valid
+    del ref_img, target.bgr
 
-    def small(x, interp=cv2.INTER_AREA):
-        return shrink(x, k, interp)
+    def small(p):
+        """A frame's copy for deciding on: colour, which its worker keeps, brightness
+        and coverage."""
+        C[p] = shrink_linear(frames[p], tables[p], k)
+        return _luma(C[p]), shrink(valids[p].astype(np.uint8), k, cv2.INTER_NEAREST) > 0
 
-    n = len(frames)
-
-    V = np.stack([small(v.astype(np.uint8), cv2.INTER_NEAREST) > 0 for v in valids])
-    C = _each(lambda i: shrink_linear(frames[i], tables[i], k), range(n))
-    Y = np.stack([_luma(c) for c in C])
+    def glance(p):
+        # Not resampled in full yet. The flow is about to move it.
+        if not p:
+            return small(0)
+        c, v = look_through(shots[idx[p]], maps[idx[p]], k, (H, W))
+        return _luma(c * tables[p][0, 255]), _inner(v)
+    Y, V = map(np.stack, zip(*_each(glance, idx, range(n))))
     h, w = Y.shape[1:]
 
     # --- parallax between stacked prints
     tell("matching the prints' heights")
-    E, _ = _excess(Y, V, GLARE_TOL_ROUGH)
+    # Half size will do: this only says where not to trust the flow
+    E, _ = _excess(np.stack([shrink(y, 2) for y in Y]),
+                   np.stack([shrink(v.astype(np.uint8), 2, cv2.INTER_NEAREST) > 0 for v in V]),
+                   GLARE_TOL_ROUGH, who=idx, px=2)
+    lit = [enlarge(e, 2, (h, w)) >= 1 for e in E]
 
-    def settle(i):
-        flow = _parallax(Y[0], Y[i], V[0] & V[i] & (E[0] < 1) & (E[i] < 1))
-        frames[i], valid = resample(shots[idx[i]], _shift(maps[i], flow, k, (H, W)), (H, W))
-        maps[i], valids[i] = None, _inner(valid)
-        V[i] = small(valids[i].astype(np.uint8), cv2.INTER_NEAREST) > 0
-        C[i] = shrink_linear(frames[i], tables[i], k)
-        Y[i] = _luma(C[i])
-    _each(settle, range(1, n))
+    def settle(p):
+        if not p:
+            return Y[0], V[0]
+        i = idx[p]
+        flow = _parallax(Y[0], Y[p], V[0] & V[p] & ~lit[0] & ~lit[p])
+        frames[p], valid = resample(shots[i], _shift(maps.pop(i), flow, k, (H, W)), (H, W))
+        shots[i] = None
+        valids[p] = _inner(valid)
+        return small(p)
+    Y, V = map(np.stack, zip(*_each(settle, idx, range(n))))
+    del lit, E, features, matched, target
 
     # --- even out the lighting, shot by shot, so what is left above the darkest
     # is reflection. Moving the phone moves its shadow and the falloff: up to 20%
     # on bare paper, which hides sheen and shows as patches where shots meet.
-    light = np.ones_like(Y)
-
-    def relight(i):
-        light[i] = _lighting(Y[0], Y[i], V[0] & V[i])
-        Y[i] *= light[i]
-    _each(relight, range(1, n))
+    light = np.stack(_each(lambda p: _lighting(Y[0], Y[p], V[0] & V[p]) if p
+                           else np.ones_like(Y[0]), idx, range(n)))
+    Y *= light
 
     tell("finding the reflections")
     # Pen strokes are thin enough to blur into the paper in what follows, and then
@@ -743,26 +853,27 @@ def merge(shots: list, names: list = None, f35s: list = None, ref: int = None,
         top = cv2.max(cv2.max(r, g), b)
         tint = top - cv2.min(cv2.min(r, g), b) > INK_CHROMA * top
         return v & (tint | (top < 0.4)), v & tint & (top >= 0.4)
-    ink, coloured = (np.any(m, 0) for m in zip(*_each(find_ink, C, Y, V)))
-    E, base = _excess(Y, V, GLARE_TOL, _dilate(coloured.astype(np.uint8), 5) > 0)
+    ink, coloured = (np.any(m, 0) for m in zip(*_each(find_ink, idx, C, Y, V)))
+    E, base = _excess(Y, V, GLARE_TOL, _dilate(coloured.astype(np.uint8), 5) > 0, idx)
 
     # --- did anything move? Asked last, because before the flow parallax looks
     # exactly like a nudged print. Glare can't be masked out here: a print that
     # moved differs from itself as much as a streak does, and would be masked with
     # it. But a streak correlates with nothing, so it upsets a tile or two at
     # most (3 on the real shots) where a print takes a whole patch of them.
-    grown = _each(lambda e: _dilate(np.minimum(e, GLARE_CAP), GLARE_GROW), E)
-    clean = [(g < 1) & v for g, v in zip(grown, V)]
-    grey = _each(lambda y: to_srgb(y).astype(np.float32), Y)
-    for i in range(1, n):
-        d, ok, _ = _tile_shifts(grey[0], grey[i], 20, V[0] & V[i])
+    def nudged(p):
+        if not p:
+            return 0
+        d, ok, _ = _tile_shifts(*(to_srgb(y).astype(np.float32) for y in (Y[0], Y[p])), 20,
+                                V[0] & V[p])
         off = ok & (np.hypot(d[..., 0], d[..., 1]) > MOVE_TOL)
         size = cv2.connectedComponentsWithStats(off.astype(np.uint8))[2][1:, cv2.CC_STAT_AREA]
-        reports[idx[i]].moved = int(size[size >= MOVE_TILES].sum())
+        return int(size[size >= MOVE_TILES].sum())
+    for i, moved in zip(idx, _each(nudged, idx, range(n))):
+        reports[i].moved = moved
 
     tell("choosing the clean view of each spot")
     # --- choose: least reflection first, best focus among those
-    glare = np.stack([_blur(g, 5) for g in grown])
     # On bare paper the focus rule runs backwards. The border is embossed, and lit
     # at a low angle it glitters without getting much brighter on average, so the
     # test above lets it by and the focus test would then pick it for its detail.
@@ -786,7 +897,9 @@ def merge(shots: list, names: list = None, f35s: list = None, ref: int = None,
     under, over_written = _blur(blank, SPARKLE_LEVEL) + 1e-3, _blur(written, GLITTER_SIGMA) + 1e-2
 
     def detail(i):
-        y, c = Y[i], clean[i]
+        y = Y[i]
+        glare = _dilate(np.minimum(E[i], GLARE_CAP), GLARE_GROW)
+        clean = (glare < 1) & V[i]
         level = _blur(y * blank, SPARKLE_LEVEL) / under
         over = np.maximum(y / np.maximum(level, 0.05) - SPARKLE_FROM, 0) * written
         sparkle = _blur(over, GLITTER_SIGMA) / over_written * written
@@ -794,48 +907,68 @@ def merge(shots: list, names: list = None, f35s: list = None, ref: int = None,
         # pixels only, or the hard rim of a streak counts as detail
         lap = shrink_linear(frames[i], tables[i], k, _detail, DETAIL_REACH)
         glitter = np.log(_blur(lap * paper, GLITTER_SIGMA) / (bare + 1e-3) + GLITTER_FLOOR)
-        c = c.astype(np.float32) * (1 - paper)
+        c = clean.astype(np.float32) * (1 - paper)
         focus = np.log((_blur(lap * c, FOCUS_SIGMA) + 1e-7) / (_blur(c, FOCUS_SIGMA) + 1e-3))
-        return sparkle, focus, glitter, _halo(E[i])
-    sparkle, focus, glitter, halo = map(np.stack, zip(*_each(detail, range(n))))
+        return (sparkle, focus, glitter,
+                HALO_COST * (1 - border) * _halo(E[i]) + GLARE_COST * _blur(glare, 5))
+    top, (sparkle, focus, glitter, lit) = _each_rows(detail, idx, h, range(n))
     wt = np.empty(Y.shape, np.float32)
 
     def choose(s):
-        v, f = V[:, s], focus[:, s]
-        g = glitter[:, s] - np.where(v.any(0), np.where(v, glitter[:, s], np.inf).min(0), 0)
+        here = slice(s.start - top, s.stop - top)
+        v, f, g = V[:, s], focus[:, here], glitter[:, here]
+        g = g - np.where(v.any(0), np.where(v, g, np.inf).min(0), 0)
         g[~v] = 0
         score = (np.maximum(FOCUS_WEIGHT * (f - f.max(0)), -FOCUS_CAP)
-                 - np.minimum(GLITTER_COST * bare[s] * g + SPARKLE_COST * sparkle[:, s], GLITTER_CAP)
-                 - HALO_COST * (1 - border[s]) * halo[:, s]
-                 - GLARE_COST * glare[:, s])
+                 - np.minimum(GLITTER_COST * bare[s] * g + SPARKLE_COST * sparkle[:, here], GLITTER_CAP)
+                 - lit[:, here])
         score[~v] = -1e6
         x = np.exp(score - score.max(0))
         wt[:, s] = x / x.sum(0)
-    _in_strips(choose, h)
+    _by_rows(choose, h, wt)
+    del sparkle, focus, glitter, lit, border, bare, paper, under
+    del over_written, written, blank, typical, base, Y
     # half size: it is only ever looked at blurred
-    colour = enlarge(_typical(
-        np.stack(_each(lambda c, g: shrink(c * g[..., None], 2), C, light)),
-        np.stack([shrink(v.astype(np.uint8), 2, cv2.INTER_NEAREST) > 0 for v in V])), 2, (h, w))
+    colour = _typical(
+        np.stack(_each(lambda c, g: shrink(c * g[..., None], 2), idx, C, light)),
+        np.stack([shrink(v.astype(np.uint8), 2, cv2.INTER_NEAREST) > 0 for v in V]))
     desk = _blur(_desk(pale, colour), 2)
-    even, some = _even_weights(E, V, desk)
+    even, some = _even_weights(E, V, desk, idx)
     wt += desk * some * (even - wt)
+    E = E > 1
+    del C, desk, even, some, colour, pale, ink, coloured
 
     tell("putting it together")
-    out = np.empty((H, W, 3), np.uint8)
-    seen, stuck = np.empty((H, W), bool), np.empty((H, W), bool)
+    # Every shot is needed at every spot now, so workers swap rows of them for rows
+    blocks, own = _blocks(H), TEAM.rank if TEAM else 0
+    rows = blocks[own]
+    if TEAM:
+        got = TEAM.swap([[(frames[p][b], valids[p][b]) if frames[p] is not None else None
+                          for p in range(n)] for b in blocks])
+        frames, valids = zip(*[got[i % TEAM.size][p] for p, i in enumerate(idx)])
+        del got
+    tall = rows.stop - rows.start
+    out = np.empty((tall, W, 3), np.uint8)
+    seen, stuck = np.empty((tall, W), bool), np.empty((tall, W), bool)
 
     def blend(s):
         total, acc, bad = 0, 0, True
-        for i in range(n):
-            lin, v = cv2.LUT(frames[i][s], tables[i]), valids[i][s]
-            a = enlarge_rows(wt[i], k, s, W) * v
+        full = slice(s.start + rows.start, s.stop + rows.start)
+        for p in range(n):
+            lin, v = cv2.LUT(frames[p][s], tables[p]), valids[p][s]
+            a = enlarge_rows(wt[p], k, full, W) * v
             total = total + a
-            acc = acc + (a * enlarge_rows(light[i], k, s, W))[..., None] * lin
+            acc = acc + (a * enlarge_rows(light[p], k, full, W))[..., None] * lin
             # judged before the lighting match, on the shot's own terms
-            bad = bad & (~v | (_luma(lin) / _gain(reports[idx[i]]) > 0.97))
+            bad = bad & (~v | (_luma(lin) / _gain(reports[idx[p]]) > 0.97))
         seen[s], stuck[s] = total > 1e-6, bad
-        out[s] = to_srgb(acc / np.maximum(total, 1e-6)[..., None]).round()
-    _in_strips(blend, H)
+        out[s] = srgb8(acc / np.maximum(total, 1e-6)[..., None])
+    _in_strips(blend, tall)
+    if TEAM:
+        got = TEAM.swap([(out, seen, stuck)] + [None] * (TEAM.size - 1))
+        if own:
+            return None
+        out, seen, stuck = map(np.concatenate, zip(*got))
 
     sk = min(1.0, 400 / max(H, W))
     cover = cv2.resize(seen.astype(np.float32), None, fx=sk, fy=sk, interpolation=cv2.INTER_AREA)
@@ -844,7 +977,7 @@ def merge(shots: list, names: list = None, f35s: list = None, ref: int = None,
     small_crop = np.s_[y0 // k:y1 // k, x0 // k:x1 // k]
     for i, r in enumerate(idx):
         v = V[i][small_crop]
-        reports[r].glare = float((E[i][small_crop] > 1)[v].mean()) if v.any() else 0.0
+        reports[r].glare = float(E[i][small_crop][v].mean()) if v.any() else 0.0
         reports[r].share = float(wt[i][small_crop].mean())
     stats = dict(one_shot=float((V[(slice(None),) + small_crop].sum(0) < 2).mean()),
                  stuck=float((stuck & seen)[crop].mean()))

@@ -6,11 +6,11 @@
     python3 tools/webglare.py <shot*>.jpg --desktop     # and how far off the desktop it is
 
 The page runs the same Python, so there are no thresholds here to calibrate and no
-sweep to compare. What can differ is what is under it: an older OpenCV, one thread,
-4 GB of memory at the most. `--desktop` runs the tool here too and measures the gap.
+sweep to compare. What can differ is what is under it: an older OpenCV, workers
+for threads, 4 GB of memory at the most in each. `--desktop` runs the tool here too and measures the gap.
 
 The page needs http, so it is always driven from an assembled copy of the site. What it
-downloads (20 MB) is kept in ~/.cache/checleaner, and fetched only once.
+downloads (9 MB, OpenCV being in web/) is kept in ~/.cache/checleaner, and fetched only once.
 
 Needs Playwright (`pip install playwright && playwright install chromium`).
 """

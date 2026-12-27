@@ -85,8 +85,8 @@ one that is straight-on and free of reflections. Run it before Checleaner.</p>
 </div>
 
 <p class="hint">Keep the prints still and move the phone, so the reflections land somewhere
-else each time. A merge takes a minute or more, with this page kept open. The first one
-also downloads about 20 MB, which is kept for next time, offline too.</p>
+else each time. Keep this page open while it works. Opening it the first time downloads
+about 14 MB, which is kept for next time, offline too.</p>
 <p class="hint">Is the trouble focus, not reflections? Use <a href="./focusmerge.html">Focusmerge</a>.</p>
 
 <script>
@@ -96,8 +96,9 @@ also downloads about 20 MB, which is kept for next time, offline too.</p>
    browser). The tool rests on SIFT, dense optical flow and a line detector, none of
    which a page can reasonably rewrite, and on some sixty constants that would all have
    to be calibrated a second time. So there is nothing here to keep in step: change the
-   tool and this page changes with it. The price is a 20 MB download, once, and one
-   processor core, as Python in a browser has no threads.
+   tool and this page changes with it. The price is a 14 MB download, once. Python in
+   a browser has no threads, so a few workers each run the whole merge and do a share of
+   every step (glaremerge.TEAM).
 
    What is here is only what the command line does for the tool on a desktop: hand it
    the files, and say in the page's words what it found. */
@@ -105,52 +106,89 @@ also downloads about 20 MB, which is kept for next time, offline too.</p>
 // Pinned exactly, and also named in web/sw.js, which keeps it for offline use.
 const PYODIDE = "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/";
 
-/* Total megapixels a merge is given; past this the shots are scaled down together, and
-   the page says so. Four 12.5 Mpx shots come to 50 and need 1.9 GB at the peak, three
-   need 1.6. A browser gives Python 4 GB at the very most and a phone rather less. */
-const MAX_TOTAL_MPX = 52;
-const RETRY = 0.5;              // of the pixels, when that turned out to be too many
+// OpenCV as Pyodide ships it is built for size, without the processor's vector
+// instructions, and a merge takes 2.3 times as long on it. tools/build_opencv.sh made this one.
+const OPENCV = "opencv_python-4.11.0.86-cp314-cp314-pyemscripten_2026_0_wasm32.whl";
+const PIEXIF = "piexif-1.1.3-py2.py3-none-any.whl";
+const SOURCES = ["py/checleaner.py", "py/tools/focusmerge.py", "py/tools/glaremerge.py"];
+// Fetched ahead of the workers, or each of them would download its own
+const RUNTIME = ["pyodide.mjs", "pyodide.asm.mjs", "pyodide.asm.wasm", "python_stdlib.zip",
+                 "pyodide-lock.json", "numpy-2.4.6-cp314-cp314-pyemscripten_2026_0_wasm32.whl"];
+
+/* How a merge is run: with how many workers, on how many megapixels in total, past which
+   the shots are scaled down together and the page says so. The next one down is for when
+   the phone runs out of memory. Three workers take 2.2 GB between them on three 12 MP shots
+   and 2.8 on four; a fourth worker was no faster. */
+const PLANS = [[3, 52], [2, 52], [1, 52], [1, 26], [1, 13]];
+// A worker has to be able to stop and wait for another in the middle of the Python
+const CAN_WAIT = "Suspending" in WebAssembly;
 
 const WORKER = `
 import { loadPyodide } from "${PYODIDE}pyodide.mjs";
-const say = text => postMessage({ say: text });
+let py, rank, ports, inbox;
+const say = text => { if (!rank) postMessage({ say: text }); };
+
+// Give parcels[i] to worker i, and wait for what each of them has for this one
+const swap = parcels => Promise.all(ports.map((port, i) => {
+  if (!port) return null;
+  port.postMessage(parcels[i]);
+  const box = inbox[i];
+  return box.come.length ? box.come.shift() : new Promise(ok => { box.wait = ok; });
+}));
+
+async function boot(data) {
+  ({ rank, ports } = data);
+  inbox = ports.map(() => ({ come: [], wait: null }));
+  ports.forEach((port, i) => {
+    if (port) port.onmessage = ({ data }) => {
+      const { wait, come } = inbox[i];
+      inbox[i].wait = null;
+      wait ? wait(data) : come.push(data);
+    };
+  });
+  const get = async f => {
+    const r = await fetch(data.base + f);
+    if (!r.ok) throw new Error("couldn't fetch " + f);
+    return r.text();
+  };
+  const [ready, ...sources] = await Promise.all([
+    loadPyodide({ indexURL: "${PYODIDE}" }), ...data.sources.map(get)]);
+  py = ready;
+  // Loading reports a failed download by logging it and carrying on
+  const failed = [];
+  await py.loadPackage(["numpy", ...data.wheels.map(f => data.base + f)],
+                       { messageCallback() {}, errorCallback: m => failed.push(m) });
+  if (failed.length) throw new Error(failed[0]);
+  py.FS.mkdirTree("/app/tools");
+  data.sources.forEach((f, i) => py.FS.writeFile("/app/" + f.replace("py/", ""), sources[i]));
+  py.registerJsModule("page", { say, swap });
+  py.globals.set("rank", rank);
+  py.globals.set("size", ports.length);
+  await py.runPythonAsync(data.python);
+}
+
+async function merge({ files, mpx }) {
+  say("Reading the photos…");
+  for (let i = rank; i < files.length; i += ports.length)
+    py.FS.writeFile("/shot" + i, new Uint8Array(await files[i].arrayBuffer()));
+  py.globals.set("names", py.toPy(files.map(f => f.name)));
+  py.globals.set("budget", mpx * 1e6);
+  const res = JSON.parse(await py.runPythonAsync("json.dumps(main(), default=float)"));
+  if (!rank) postMessage({ res, jpeg: res.size ? py.FS.readFile("/out.jpg") : null });
+}
+
+let booted;
 onmessage = async ({ data }) => {
   try {
-    say("Getting ready… (the first time downloads about 20 MB)");
-    const get = async f => {
-      const r = await fetch(data.base + f);
-      if (!r.ok) throw new Error("couldn't fetch " + f);
-      return r.text();
-    };
-    const [py, ...sources] = await Promise.all([
-      loadPyodide({ indexURL: "${PYODIDE}" }), ...data.sources.map(get)]);
-    // Loading reports a failed download by logging it and carrying on
-    const failed = [];
-    await py.loadPackage(["numpy", "opencv-python", data.base + data.piexif],
-                         { messageCallback() {}, errorCallback: m => failed.push(m) });
-    if (failed.length) throw new Error(failed[0]);
-    py.FS.mkdirTree("/app/tools");
-    data.sources.forEach((f, i) => py.FS.writeFile("/app/" + f.replace("py/", ""), sources[i]));
-    for (let i = 0; i < data.files.length; i++) {
-      say("Reading photo " + (i + 1) + " of " + data.files.length + "…");
-      py.FS.writeFile("/shot" + i, new Uint8Array(await data.files[i].arrayBuffer()));
-    }
-    py.registerJsModule("page", { say });
-    py.globals.set("names", py.toPy(data.files.map(f => f.name)));
-    py.globals.set("budget", data.mpx * 1e6);
-    const res = JSON.parse(await py.runPythonAsync(data.python));
-    const jpeg = res.size ? py.FS.readFile("/out.jpg") : null;
-    postMessage({ res, jpeg });
+    if (data.python) await (booted = boot(data));
+    else { await booted; await merge(data); }
   } catch (err) {
     postMessage({ error: String(err.message || err) });
   }
 };`;
 
-const SOURCES = ["py/checleaner.py", "py/tools/focusmerge.py", "py/tools/glaremerge.py"];
-const PIEXIF = "piexif-1.1.3-py2.py3-none-any.whl";
-
 const PYTHON = `
-import concurrent.futures, dataclasses, json, sys, types
+import concurrent.futures, dataclasses, json, pickle, sys, types
 
 class OneByOne:
     """A thread pool for a place with no threads: does the work as it is asked for."""
@@ -173,31 +211,68 @@ sys.path.insert(0, "/app")
 import cv2
 from checleaner import _copy_exif
 from tools import glaremerge
-from page import say
+from page import say, swap
+
+class Team:
+    """This worker's end of glaremerge.TEAM."""
+    def __init__(self, rank, size): self.rank, self.size = rank, size
+    def swap(self, parts):
+        from pyodide.ffi import run_sync, to_js
+        def pack(p):
+            # Arrays beside the pickle, not in it, or each is copied twice more
+            arrays = []
+            head = pickle.dumps(p, 5, buffer_callback=arrays.append)
+            return to_js([head] + [a.raw() for a in arrays])
+        def unpack(box):
+            head, *arrays = box
+            room = [bytearray(a.byteLength) for a in arrays]
+            for a, r in zip(arrays, room):
+                a.assign_to(r)
+            return pickle.loads(head.to_bytes(), buffers=room)
+        packed = {}                       # the same thing for everyone is packed once
+        for i, p in enumerate(parts):
+            if i != self.rank and id(p) not in packed:
+                packed[id(p)] = pack(p)
+        got = run_sync(swap(to_js([None if i == self.rank else packed[id(p)]
+                                   for i, p in enumerate(parts)])))
+        packed.clear()
+        return [parts[i] if i == self.rank else unpack(got[i]) for i in range(self.size)]
+if size > 1:
+    glaremerge.TEAM = Team(rank, size)
+
+def everyone(mine):
+    """One thing about each shot, from whichever worker has the shot."""
+    got = glaremerge.TEAM.swap([mine] * size) if size > 1 else [mine]
+    return [got[i % size][i] for i in range(len(names))]
 
 def main():
-    paths = [f"/shot{i}" for i in range(len(names))]
-    shots = [cv2.imread(p) for p in paths]
-    unread = [n for n, s in zip(names, shots) if s is None]
+    paths = {i: f"/shot{i}" for i in range(rank, len(names), size)}
+    shots = {i: cv2.imread(p) for i, p in paths.items()}
+    pixels = everyone({i: 0 if s is None else s.shape[0] * s.shape[1] for i, s in shots.items()})
+    unread = [n for n, px in zip(names, pixels) if not px]
     if unread:
         return dict(unread=unread)
-    scale = min(1, (budget / sum(s.shape[0] * s.shape[1] for s in shots)) ** 0.5)
+    scale = min(1, (budget / sum(pixels)) ** 0.5)
     if scale < 1:
-        shots = [cv2.resize(s, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-                 for s in shots]
-    f35s = [glaremerge.focal_35mm(p) for p in paths]
-    out, reports, stats = glaremerge.merge(shots, list(names), f35s,
-                                           tell=lambda step: say(step.capitalize() + "…"))
+        shots = {i: cv2.resize(s, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+                 for i, s in shots.items()}
+    f35s = everyone({i: glaremerge.focal_35mm(p) for i, p in paths.items()})
+    given = [shots.pop(i, None) for i in range(len(names))]
+    done = glaremerge.merge(given, list(names), f35s, tell=lambda step: say(step.capitalize() + "…"))
+    heads = everyone({i: open(p, "rb").read() if done is None else None for i, p in paths.items()})
+    if done is None:
+        return {}
+    out, reports, stats = done
     ref = next(i for i, r in enumerate(reports) if r.reference)
     res = dict(reports=[dataclasses.asdict(r) for r in reports], stats=stats, ref=ref,
                scale=scale, focal=f35s[ref])
     if sum(not r.failed for r in reports) > 1:
         cv2.imwrite("/out.jpg", out, [cv2.IMWRITE_JPEG_QUALITY, 96])
-        _copy_exif(paths[ref], "/out.jpg", out.shape[1], out.shape[0])
+        if ref not in paths:
+            open(f"/shot{ref}", "wb").write(heads[ref])
+        _copy_exif(f"/shot{ref}", "/out.jpg", out.shape[1], out.shape[0])
         res["size"] = [out.shape[1], out.shape[0]]
     return res
-
-json.dumps(main(), default=float)
 `;
 
 const $ = id => document.getElementById(id);
@@ -207,65 +282,102 @@ const pct = v => Math.round(v * 100) + "%";
 let lastMerge = null;                      // read by tools/webglare.py
 let result = null, resultName = "";
 
-/* One worker per merge. Python never gives memory back, so ending it is the only way
-   to return a gigabyte and a half to the phone. */
-function mergeOnce(files, mpx) {
-  return new Promise((resolve, reject) => {
-    const url = URL.createObjectURL(new Blob([WORKER], { type: "text/javascript" }));
-    const worker = new Worker(url, { type: "module" });
-    const end = (settle, value) => { worker.terminate(); URL.revokeObjectURL(url); settle(value); };
-    worker.onmessage = ({ data }) => {
-      if (data.say) setStatus(data.say);
-      else if (data.error) end(reject, new Error(data.error));
-      else end(resolve, data);
-    };
-    worker.onerror = e => end(reject, new Error(e.message || "couldn't download what it runs on"));
-    worker.postMessage({ files, mpx, python: PYTHON, sources: SOURCES, piexif: PIEXIF,
-                         base: new URL("./", location.href).href });
-  });
+/* Workers with Python loaded, for one merge. Python never gives memory back, so ending
+   them is the only way to return a gigabyte or more to the phone. */
+class Team {
+  constructor(size) {
+    this.size = size;
+    const links = Array.from({ length: size }, () => Array(size).fill(null));
+    for (let a = 0; a < size; a++) for (let b = a + 1; b < size; b++) {
+      const c = new MessageChannel();
+      links[a][b] = c.port1; links[b][a] = c.port2;
+    }
+    this.url = URL.createObjectURL(new Blob([WORKER], { type: "text/javascript" }));
+    this.over = new Promise((ok, fail) => { this.ok = ok; this.fail = fail; });
+    this.over.catch(() => {});             // may go wrong before anyone is waiting
+    this.workers = links.map((ports, rank) => {
+      const w = new Worker(this.url, { type: "module" });
+      w.onmessage = ({ data }) => {
+        if (data.say) setStatus(data.say);
+        else if (data.error) this.fail(new Error(data.error));
+        else this.ok(data);
+      };
+      w.onerror = e => this.fail(new Error(e.message || "couldn't download what it runs on"));
+      w.postMessage({ rank, ports, python: PYTHON, sources: SOURCES, wheels: [OPENCV, PIEXIF],
+                      base: new URL("./", location.href).href }, ports.filter(Boolean));
+      return w;
+    });
+  }
+  async merge(files, mpx) {
+    for (const w of this.workers) w.postMessage({ files, mpx });
+    try { return await this.over; } finally { this.end(); }
+  }
+  end() {
+    for (const w of this.workers) w.terminate();
+    URL.revokeObjectURL(this.url);
+  }
 }
+
+/* Loading takes seconds, so it starts before the photos are picked. */
+let team = null, fetched = null;
+function download() {
+  return fetched ??= Promise.all([
+    ...RUNTIME.map(f => PYODIDE + f), OPENCV, PIEXIF].map(async f => {
+      const r = await fetch(f);
+      if (!r.ok) throw new Error("couldn't fetch " + f);
+      await r.arrayBuffer();
+    })).catch(err => { fetched = null; throw err; });
+}
+async function assemble(size) {
+  await download();
+  if (team && team.size !== size) { team.end(); team = null; }
+  return team ??= new Team(size);
+}
+const warmUp = () => assemble(PLANS[plan][0]).catch(() => {});   // said when it matters
 
 /* A phone short of memory closes the page without a word, and there is nothing to
    catch. So a note is left for as long as a merge is under way and on screen; finding
    it on the next visit means that happened, and from then on shots are made smaller.
    Not while hidden: phones close hidden pages for reasons of their own. */
-const NOTE = "glaremerge-under-way", LIMIT = "glaremerge-mpx";
-let underWay = 0;
+const NOTE = "glaremerge-under-way", PLAN = "glaremerge-plan";
+// Chrome tells no more than 8 GB, rounded; anything that won't say is taken at its word
+const first = !CAN_WAIT || navigator.hardwareConcurrency < 4 ? 2
+  : (navigator.deviceMemory ?? 8) < 8 ? 1 : 0;
+let plan = first, underWay = null;
 function note() {
   try {
-    if (underWay && !document.hidden) localStorage.setItem(NOTE, underWay);
+    if (underWay !== null && !document.hidden) localStorage.setItem(NOTE, underWay);
     else localStorage.removeItem(NOTE);
   } catch { /* storage switched off: go without */ }
 }
 document.addEventListener("visibilitychange", note);
-addEventListener("pagehide", () => { underWay = 0; note(); });
-function limit() {
-  try { return Math.min(MAX_TOTAL_MPX, +localStorage.getItem(LIMIT) || MAX_TOTAL_MPX); }
-  catch { return MAX_TOTAL_MPX; }
-}
+addEventListener("pagehide", () => { underWay = null; note(); });
 try {
-  const died = +localStorage.getItem(NOTE);
-  if (died) {
-    localStorage.setItem(LIMIT, died * RETRY);
+  const died = localStorage.getItem(NOTE);
+  if (died !== null) {
+    localStorage.setItem(PLAN, Math.min(+died + 1, PLANS.length - 1));
     localStorage.removeItem(NOTE);
-    setStatus("The last merge ran out of memory, so the next one will use smaller copies.");
+    setStatus("The last merge ran out of memory, so from now on they will use less.");
   }
+  plan = Math.max(first, +localStorage.getItem(PLAN) || 0);
 } catch { /* as above */ }
 
 const outOfMemory = err =>
   /memory|allocat|out of bounds|RangeError|bad_alloc|unreachable/i.test(err.message);
 
 async function merge(files) {
-  let mpx = limit();
-  for (;;) {
-    underWay = mpx; note();
+  for (let p = plan; ; p++) {
+    const [size, mpx] = PLANS[p];
+    setStatus("Getting ready… (the first time downloads about 14 MB)");
+    const crew = await assemble(size);
+    team = null;                           // good for one merge
+    underWay = p; note();
     try {
-      return await mergeOnce(files, mpx);
+      return await crew.merge(files, mpx);
     } catch (err) {
-      if (!outOfMemory(err) || mpx < MAX_TOTAL_MPX / 5) throw err;
-      mpx *= RETRY;
+      if (!outOfMemory(err) || p + 1 === PLANS.length) throw err;
     } finally {
-      underWay = 0; note();
+      underWay = null; note();
     }
   }
 }
@@ -361,6 +473,10 @@ if (location.protocol === "file:") {
   $("pick").disabled = true;
 } else if ("serviceWorker" in navigator)
   navigator.serviceWorker.register("sw.js").catch(() => {});
+if (location.protocol !== "file:") {
+  if (!navigator.connection?.saveData) warmUp();
+  $("pick").addEventListener("click", warmUp);
+}
 </script>
 </body>
 </html>

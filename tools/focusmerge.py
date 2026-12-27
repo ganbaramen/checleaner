@@ -177,12 +177,21 @@ def linear_table(gains=(1.0, 1.0, 1.0)) -> np.ndarray:
     return np.stack([ramp * g for g in gains], -1).reshape(1, 256, 3)
 
 
+# Fine enough that a step is never more than a twentieth of a level, even in the dark
+_SRGB8 = to_srgb(np.arange(65536, dtype=np.float32) / 65535).round().astype(np.uint8)
+
+
+def srgb8(lin: np.ndarray) -> np.ndarray:
+    """to_srgb() rounded to 8 bits, looked up. The power it saves is slow in a browser."""
+    return _SRGB8[(np.clip(lin, 0, 1) * 65535 + 0.5).astype(np.uint16)]
+
+
 def to_srgb8(lin: np.ndarray) -> np.ndarray:
-    """to_srgb() rounded to 8 bits, on every core."""
+    """srgb8() of a whole frame, on every core."""
     out = np.empty(lin.shape, np.uint8)
 
     def strip(s):
-        out[s] = to_srgb(lin[s]).round()
+        out[s] = srgb8(lin[s])
     _in_strips(strip, len(lin))
     return out
 
@@ -216,10 +225,10 @@ def _detail(lin_bgr: np.ndarray) -> np.ndarray:
 _SIFT = threading.Lock()
 
 
-def find_features(bgr: np.ndarray):
+def find_features(bgr: np.ndarray, size: int = MATCH_SIZE):
     """SIFT keypoints as (N x 2 positions in full-size px, descriptors)."""
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-    k = max(2, -(-max(gray.shape) // MATCH_SIZE))      # SIFT starts by doubling it again
+    k = max(2, -(-max(gray.shape) // size))            # SIFT starts by doubling it again
     gray = shrink(gray, k)
     with _SIFT:
         kp, d = cv2.SIFT_create(nfeatures=SIFT_FEATURES).detectAndCompute(gray, None)
@@ -477,6 +486,26 @@ def _plausible(H: np.ndarray, shape, ref_shape) -> bool:
     return 1 / MAX_ZOOM < zoom < MAX_ZOOM
 
 
+def covered(H: np.ndarray, shape, size) -> np.ndarray:
+    """Where a photo of `shape` lands in a frame of `size`, both (h, w), seen through H."""
+    h, w = shape[:2]
+    q = cv2.perspectiveTransform(np.float32([[[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]]]), H)
+    return cv2.fillConvexPoly(np.zeros(size, np.uint8), np.round(q[0]).astype(np.int32), 1) > 0
+
+
+def look_through(img: np.ndarray, where: tuple, k: int, shape: tuple):
+    """resample() to a frame `k` times smaller, in linear light, without making the full
+    one: (linear BGR, where the map lands inside the photo)."""
+    h, w = img.shape[:2]
+    n = [-(-s // k) for s in shape]
+    x, y = np.meshgrid(*[(np.arange(m, dtype=np.float32) + 0.5) * k - 0.5 for m in n[::-1]])
+    pad = MAP_PAD * COARSE
+    x, y = (sample_at(m, x + pad, y + pad, 1 / COARSE, 1 / COARSE) for m in where)
+    small = shrink_linear(img, linear_table(), k)
+    return (sample_at(small, x, y, 1 / k, 1 / k),
+            (x >= 1) & (x <= w - 3) & (y >= 1) & (y <= h - 3))
+
+
 def align(ref, img_bgr: np.ndarray, name: str = "",
           refine: bool = True, ref_valid: np.ndarray = None):
     """Put one frame into the reference's pixel grid, in linear light.
@@ -501,13 +530,15 @@ def align(ref, img_bgr: np.ndarray, name: str = "",
 
 
 def register(ref: Reference, img_bgr: np.ndarray, name: str, refine: bool = True,
-             features=None):
+             features=None, frame: bool = True, matched=None):
     """align(), stopping short of linear light: (8-bit frame, valid, map, report). Its
     gains are in the report. A quarter of the memory, for callers that hold several,
-    and the map lets glaremerge move a frame again without resampling it twice."""
+    and the map lets glaremerge move a frame again without resampling it twice. It has no
+    use for the frame before that, so it can do without (`frame=False`). `matched` is
+    _homography()'s answer, if that has been asked already."""
     rep = FrameReport(name=name)
     h, w = ref.gray.shape
-    H, rep.matches, rep.inliers, rep.reproj = _homography(
+    H, rep.matches, rep.inliers, rep.reproj = matched or _homography(
         ref.features, features or find_features(img_bgr))
     if H is None or rep.inliers < MIN_INLIERS:
         rep.failed = (f"only {rep.inliers} inliers from {rep.matches} matches "
@@ -521,7 +552,7 @@ def register(ref: Reference, img_bgr: np.ndarray, name: str, refine: bool = True
 
     gray = cv2.warpPerspective(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY), H, (w, h),
                                flags=cv2.INTER_CUBIC)
-    valid = cv2.warpPerspective(np.ones(img_bgr.shape[:2], np.uint8), H, (w, h)) > 0
+    valid = covered(H, img_bgr.shape, (h, w))
     both = valid if ref.valid is None else valid & ref.valid
     field, residual, rep.moved = refine_field(ref.gray, gray, valid=both)
     # The movement check is measured either way: --no-refine turns off the
@@ -531,8 +562,16 @@ def register(ref: Reference, img_bgr: np.ndarray, name: str, refine: bool = True
     else:
         field = map_nodes(h, w)
     where = _through(H, field)
-    warped, valid = resample(img_bgr, where, (h, w))
-    both = valid if ref.valid is None else valid & ref.valid
+    if frame:
+        warped, valid = resample(img_bgr, where, (h, w))
+        b_lp = _tone(warped)
+        small, inside = shrink(warped, COARSE, cv2.INTER_NEAREST), shrink(
+            valid.astype(np.uint8), COARSE, cv2.INTER_NEAREST) > 0
+    else:
+        warped = valid = None
+        b_lp, inside = look_through(img_bgr, where, COARSE, (h, w))
+        small = to_srgb8(b_lp)
+        b_lp = cv2.GaussianBlur(b_lp, (0, 0), GAIN_BLUR / COARSE)
 
     # Fit the ratio on low-passed copies. Straight least squares on the pixels
     # is biased by exactly the thing this tool exists for: where the reference is
@@ -542,7 +581,7 @@ def register(ref: Reference, img_bgr: np.ndarray, name: str, refine: bool = True
     # known 1.06 stop between the frames that came out as 0.904 instead of 0.943.
     # Past the defocus scale both frames carry the same picture, so blurring first
     # leaves only the tone difference the gain is meant to describe.
-    a_lp, b_lp = ref.tone, _tone(warped)
+    a_lp = ref.tone
 
     def sample(x):
         return shrink(x, COARSE, cv2.INTER_NEAREST)
@@ -552,8 +591,10 @@ def register(ref: Reference, img_bgr: np.ndarray, name: str, refine: bool = True
     # ran on the pixels; with the low-pass above it measures as nothing, on a
     # fixture whose middle 36% is deliberately blown. Kept because it is correct
     # and free, not because it is currently doing work.
-    ref_gray, warped_gray = sample(ref.gray), cv2.cvtColor(sample(warped), cv2.COLOR_BGR2GRAY)
-    usable = ((sample(both.astype(np.uint8)) > 0) & (ref_gray > 8) & (ref_gray < 248)
+    ref_gray, warped_gray = sample(ref.gray), cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    if ref.valid is not None:
+        inside &= sample(ref.valid.astype(np.uint8)) > 0
+    usable = (inside & (ref_gray > 8) & (ref_gray < 248)
               & (warped_gray > 8) & (warped_gray < 248))
     a, b = a_lp[usable].astype(np.float64), b_lp[usable].astype(np.float64)
     rep.gains = tuple(float(g) for g in (a * b).sum(0) / np.maximum((b * b).sum(0), 1e-9))

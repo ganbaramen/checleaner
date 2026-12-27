@@ -2,7 +2,7 @@
    Two jobs: keep the app usable offline once installed, and receive an image
    shared to it from the Android share sheet (Web Share Target). Bump VERSION
    to force clients onto a new app shell. */
-const VERSION = "checleaner-v6";
+const VERSION = "checleaner-v7";
 // Pinned exactly: the app hard-codes the same version, and an unpinned runtime
 // could change decode behaviour under a cached model without anything here
 // noticing. Only these two files are ever fetched -- verified by watching the
@@ -19,8 +19,9 @@ const SHELL = ["./", "./index.html", "./manifest.webmanifest",
                "./focusmerge.html",
                // Glaremerge runs the desktop tool itself, so its Python comes along
                "./glaremerge.html", "./piexif-1.1.3-py2.py3-none-any.whl",
+               "./opencv_python-4.11.0.86-cp314-cp314-pyemscripten_2026_0_wasm32.whl",
                "./py/checleaner.py", "./py/tools/focusmerge.py", "./py/tools/glaremerge.py"];
-// What glaremerge.html runs that Python on, 20 MB of it. Kept from its first use, not
+// What glaremerge.html runs that Python on, 9 MB of it. Kept from its first use, not
 // fetched for everyone who installs the app, and in a cache of its own so that a new
 // VERSION doesn't download it again. The page names the same version.
 const PYODIDE = "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/";

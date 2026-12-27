@@ -1292,23 +1292,40 @@ SIFT, dense optical flow and a line detector, and on some sixty constants that w
 calibrating a second time and then again after every fix. So the page and the tool cannot
 drift. What it costs:
 
-- **A 20 MB download**, once. The service worker keeps it, so later merges work offline.
-- **One core and no vector instructions**: 35–50 s for three or four shots on the Mac that
-  takes 4 s natively. A phone is slower; it has not been timed on one. `tell` in `merge()`
-  is there so the page can say what it is doing.
-- **Memory.** 1.6 GB for three 12.5 Mpx shots, 1.9 for four. Past `MAX_TOTAL_MPX` = 52 in
-  total the shots are scaled down together, and the page says so. If memory still runs out
-  it tries again with half the pixels. A phone may instead close the page without a word,
-  so a note is kept while a merge is on screen, and finding it on the next visit lowers
-  the limit for good.
+- **A 14 MB download**, once. The service worker keeps it, so later merges work offline.
+- **Time.** 7–10 s for three or four shots on the Mac that takes 4 s natively, once Python
+  has loaded, which starts when the page opens. A phone is slower; it has not been timed
+  on one. `tell` in `merge()` is there so the page can say what it is doing.
+- **Memory.** Three workers take 2.2 GB between them for three 12.5 Mpx shots, 2.8 for
+  four. Past 52 Mpx in total the shots are scaled down together, and the page says so. If
+  memory still runs out it goes to the next of `PLANS`: fewer workers first, then fewer
+  pixels. A phone may instead close the page without a word, so a note is kept while a
+  merge is on screen, and finding it on the next visit moves a plan down for good.
 
-Two things in the tool are the way they are for this. A disc is dilated as a set of boxes
+**Its own OpenCV.** Pyodide's is compiled for size, without vector instructions, and on it
+a merge takes 2.3 times as long. `tools/build_opencv.sh` builds the one in `web/`: the same
+source, optimised, and only the modules needed, so a smaller download too.
+
+**A team of workers.** Python in a browser has no threads, so three web workers each run
+the whole of `merge()` on the same numbers. In a `TEAM`, `_each` does only the shots that
+are this worker's and `_by_rows` only its rows, and they swap what they made. Code outside
+those runs in all of them, so it must not depend on which worker it is in. The photo is
+the same to the byte however many there are, and a test pins that. A worker has to stop
+mid-Python and wait, which takes Chrome 137; anything older gets one worker. Four were no
+faster than three.
+
+Some things in the tool are the way they are for this. A disc is dilated as a set of boxes
 (`_each_box`): same bytes, and half the time in a browser went on discs. And `_descend` is
 scipy's Nelder-Mead written out, which saves a 14 MB download. Both are pinned to the
-originals by tests.
+originals by tests. Keypoints come from a copy half the size focusmerge uses, and the
+rough first look for glare and the desk mask are worked out at half size. Arrays are
+dropped as soon as they are finished with, since each worker holds its own.
+
+SIFT in quarters, to share one frame between workers, was tried and dropped: two different
+layouts then agreed on 63 points where they had on 47, and 60 passes for the same layout.
 
 The answer is the desktop's but not its bytes, since OpenCV is 4.11 there. On the three
-sets of 2026-12-26 the shots' shares agree to a point and the mean difference is 1.2–1.9
+sets of 2026-12-26 the shots' shares agree to a point and the mean difference is 1.2–2.0
 levels of 255.
 
 ---
